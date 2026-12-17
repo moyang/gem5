@@ -1449,6 +1449,7 @@ InstructionQueue::doSquash(ThreadID tid)
                     tid, squashed_inst->seqNum, squashed_inst->pcState());
 
             bool is_acq_rel = squashed_inst->isFullMemBarrier() &&
+                         !squashed_inst->isNonSpeculative() &&
                          (squashed_inst->isLoad() ||
                           (squashed_inst->isStore() &&
                              !squashed_inst->isStoreConditional()));

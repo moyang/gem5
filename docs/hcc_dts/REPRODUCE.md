@@ -175,3 +175,51 @@ python3 tests/hcc_dts/scripts/parse_stats.py eval_out/eval_64/cilk5-mm__bt_hcc_d
 - `network` (Garnet 3.0 `flits_injected`, `packets_injected`, `injected_bytes`, `avg_flit_latency`, `avg_hops`)
 - `traffic` (9-category byte breakdown for `HCC_Two_Level`, or 4-channel REQ/SNP/RSP/DAT bytes + `AllocSnoop`/`CompAck`/`ReadShared`/`CleanUnique` counts for `CHI`)
 - `uli` (`reqs_sent`, `resps_ack`, `resps_nack`, `avg_oneway_hops`, `avg_oneway_lat`, `avg_rt_lat`, `net_util_pct`, `tiny_int_avg_lat`, `big_int_avg_lat`, `handler_overhead_pct`)
+
+---
+
+## 7. Running 2027 `MinorCPU`, `Zacas`, `vDTS`, and 4-Chiplet UCIe Evaluations (`hcc-vdts-isca2027`)
+
+Check out the `hcc-vdts-isca2027` branch, build `build/RISCV_HCC/gem5.fast`, and compile the standalone benchmark & runtime suite from `https://github.com/moyang/paper-sc3-benchmarks`:
+
+```bash
+git checkout hcc-vdts-isca2027
+scons -j$(nproc) --ignore-style build/RISCV_HCC/gem5.fast
+
+git clone https://github.com/moyang/paper-sc3-benchmarks.git
+make -C paper-sc3-benchmarks -j8
+```
+
+### Example 64-Core Commands
+
+```bash
+# 1. 64-core Monolithic Arm AMBA 5 CHI + Lock-Free Chase-Lev + RISC-V Zacas (MinorCPU tiny cores)
+./build/RISCV_HCC/gem5.fast -d m5out/mono_chi_cl_zacas \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_chi --tiny-cpu minor \
+    --mesh-rows 8 --mesh-cols 8 \
+    --cmd paper-sc3-benchmarks/bin/ligra_chlev_zacas \
+    --options "-a bfs -n 4096 -d 8 -g 32 -t 64"
+
+# 2. 64-core Monolithic Scoped HCC + vDTS (MinorCPU tiny cores, 2c vUITT$ hit)
+./build/RISCV_HCC/gem5.fast -d m5out/mono_vdts \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_hcc_dts_gwb --tiny-cpu minor \
+    --mesh-rows 8 --mesh-cols 8 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ligra_dts_zacas \
+    --options "-a bfs -n 4096 -d 8 -g 32 -t 64"
+
+# 3. 64-core 4-Chiplet UCIe 2.0 (20c D2D) with Adaptive-Backoff Chiplet Stealing (K=2: -c 4 -p -2)
+./build/RISCV_HCC/gem5.fast -d m5out/c4_vdts_adapt \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_hcc_dts_gwb --tiny-cpu minor \
+    --mesh-rows 8 --mesh-cols 8 \
+    --chiplet-rows 2 --chiplet-cols 2 --ucie-latency 20 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ligra_dts_zacas \
+    --options "-a bfs -n 4096 -d 8 -g 32 -t 64 -c 4 -p -2"
+
+# 4. Virtualization Latency (300c UINTR-class) & Preemption Steal-NACK Stress Test
+./build/RISCV_HCC/gem5.fast -d m5out/vdts_uintr_300c \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_hcc_dts_gwb --tiny-cpu minor \
+    --mesh-rows 8 --mesh-cols 8 --vuli-lookup-latency 300 \
+    --preempt-interval 20000 --preempt-duration 5000 \
+    --cmd paper-sc3-benchmarks/bin/cilk5_dts_zacas \
+    --options "-a cs -n 10000 -g 64 -t 64"
+```

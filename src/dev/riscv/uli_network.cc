@@ -1,6 +1,7 @@
 /*
  * Cycle-Accurate Inter-Processor User-Level Interrupt (ULI) Mesh Network
- * and Per-Core ULI Hardware Unit for Direct Task Stealing (DTS).
+ * and Per-Core Virtualized ULI Hardware Unit (vUITT / AIA / UINTR-class)
+ * for Direct Task Stealing (DTS / vDTS).
  */
 
 #include "dev/riscv/uli_network.hh"
@@ -40,7 +41,11 @@ UliNetwork::UliStats::UliStats(statistics::Group *parent)
       ADD_STAT(totalHandlerCycles, "Total cycles spent inside ULI handlers"),
       ADD_STAT(handlersCompleted, "Total ULI handlers completed (uret)"),
       ADD_STAT(reqBytes, "Total ULI request traffic in bytes (8B single-word)"),
-      ADD_STAT(respBytes, "Total ULI response traffic in bytes (8B single-word)")
+      ADD_STAT(respBytes, "Total ULI response traffic in bytes (8B single-word)"),
+      ADD_STAT(vUittHits, "Total successful ASID-checked vUITT translations"),
+      ADD_STAT(vUittPreemptNacks, "Total hardware NACKs due to OS-preempted vUITT entry"),
+      ADD_STAT(vUittAsidNacks, "Total hardware NACKs due to ASID/capability mismatch"),
+      ADD_STAT(ucieCrossings, "Total ULI messages traversing a UCIe die-to-die bridge")
 {}
 
 UliNetwork::UliNetwork(const Params &p)
@@ -49,9 +54,17 @@ UliNetwork::UliNetwork(const Params &p)
       numCols(p.num_cols),
       channelLatency(p.channel_latency),
       routerLatency(p.router_latency),
+      chipletRows(std::max(1, p.chiplet_rows)),
+      chipletCols(std::max(1, p.chiplet_cols)),
+      ucieLatency(p.ucie_latency),
+      vuliLookupLatency(p.vuli_lookup_latency),
+      sharedNocExtraCycles(p.shared_noc_extra_cycles),
+      preemptIntervalCycles(p.preempt_interval_cycles),
+      preemptDurationCycles(p.preempt_duration_cycles),
       cpus(p.cpus),
       routerIds(p.router_ids),
       units(p.cpus.size()),
+      vuitt(p.cpus.size()),
       linkFreeCycle(std::max<size_t>(p.cpus.size(),
                     static_cast<size_t>(p.num_rows * p.num_cols)) * 8,
                     Cycles(0)),
@@ -59,6 +72,12 @@ UliNetwork::UliNetwork(const Params &p)
 {
     for (int id : p.big_core_ids) {
         bigCoreIds.insert(id);
+    }
+    for (size_t i = 0; i < vuitt.size(); ++i) {
+        vuitt[i].valid = true;
+        vuitt[i].asid = 1;
+        vuitt[i].physCore = static_cast<int>(i);
+        vuitt[i].preemptUntil = Cycles(0);
     }
 }
 
@@ -74,6 +93,35 @@ UliNetwork::init()
 {
     ClockedObject::init();
     _instance = this;
+
+    if (preemptIntervalCycles > Cycles(0) && !vuitt.empty()) {
+        schedule(new EventFunctionWrapper(
+            [this]() { triggerPeriodicPreemption(); },
+            "UliPeriodicPreempt", true),
+            clockEdge(preemptIntervalCycles));
+    }
+}
+
+void
+UliNetwork::triggerPeriodicPreemption()
+{
+    if (vuitt.empty()) {
+        return;
+    }
+    // Deterministically pick the next non-root worker to mark preempted in vUITT
+    size_t n = vuitt.size();
+    for (size_t tries = 0; tries < n; ++tries) {
+        size_t cand = nextPreemptVictim % n;
+        nextPreemptVictim = (nextPreemptVictim + 1) % n;
+        if (cand != 0) {
+            vuitt[cand].preemptUntil = curCycle() + preemptDurationCycles;
+            break;
+        }
+    }
+    schedule(new EventFunctionWrapper(
+        [this]() { triggerPeriodicPreemption(); },
+        "UliPeriodicPreempt", true),
+        clockEdge(preemptIntervalCycles));
 }
 
 Cycles
@@ -90,32 +138,47 @@ UliNetwork::routeMessage(int src, int dst, int vc, int &hops_out)
     int dst_r = dst_rtr / numCols;
     int dst_c = dst_rtr % numCols;
 
+    int chip_h = std::max(1, numRows / chipletRows);
+    int chip_w = std::max(1, numCols / chipletCols);
+
     // Injection router latency
     t += routerLatency;
 
     // XY routing: X (columns) first, then Y (rows)
     while (c != dst_c) {
         int dir = (dst_c > c) ? 0 : 1; // 0=East, 1=West
+        int next_c = c + ((dst_c > c) ? 1 : -1);
         int node = r * numCols + c;
         Cycles &free_at = linkBusyUntil(node, dir, vc);
         Cycles depart = std::max(t, free_at);
         free_at = depart + Cycles(1);
-        t = depart + channelLatency + routerLatency;
+        Cycles extra = sharedNocExtraCycles;
+        if (ucieLatency > Cycles(0) && (c / chip_w) != (next_c / chip_w)) {
+            extra += ucieLatency;
+            stats.ucieCrossings++;
+        }
+        t = depart + channelLatency + routerLatency + extra;
         stats.linkBusyCycles++;
         hops++;
-        c += (dst_c > c) ? 1 : -1;
+        c = next_c;
     }
 
     while (r != dst_r) {
         int dir = (dst_r > r) ? 2 : 3; // 2=South, 3=North
+        int next_r = r + ((dst_r > r) ? 1 : -1);
         int node = r * numCols + c;
         Cycles &free_at = linkBusyUntil(node, dir, vc);
         Cycles depart = std::max(t, free_at);
         free_at = depart + Cycles(1);
-        t = depart + channelLatency + routerLatency;
+        Cycles extra = sharedNocExtraCycles;
+        if (ucieLatency > Cycles(0) && (r / chip_h) != (next_r / chip_h)) {
+            extra += ucieLatency;
+            stats.ucieCrossings++;
+        }
+        t = depart + channelLatency + routerLatency + extra;
         stats.linkBusyCycles++;
         hops++;
-        r += (dst_r > r) ? 1 : -1;
+        r = next_r;
     }
 
     // Ejection link latency
@@ -130,7 +193,7 @@ UliNetwork::routeMessage(int src, int dst, int vc, int &hops_out)
 void
 UliNetwork::sendReq(int src_core, uint64_t val)
 {
-    int dst_core = static_cast<int>(val & 0xFFFFULL);
+    int logical_dst = static_cast<int>(val & 0xFFFFULL);
     uint64_t payload = (val >> 16);
 
     if (src_core < 0 || src_core >= static_cast<int>(units.size())) {
@@ -145,21 +208,53 @@ UliNetwork::sendReq(int src_core, uint64_t val)
     stats.reqsSent++;
     stats.reqBytes += 8;
 
-    // Self-steal or out-of-range target returns immediate NACK
-    if (dst_core < 0 || dst_core >= static_cast<int>(units.size()) ||
-        dst_core == src_core) {
+    // Self-steal or out-of-range logical target returns immediate NACK
+    if (logical_dst < 0 || logical_dst >= static_cast<int>(vuitt.size()) ||
+        logical_dst == src_core) {
         stats.respsNack++;
         stats.respBytes += 8;
         schedule(new EventFunctionWrapper(
-            [this, src_core, dst_core]() {
-                deliverResp(dst_core, src_core, 1 /* NACK */, 0);
+            [this, src_core, logical_dst]() {
+                deliverResp(logical_dst, src_core, 1 /* NACK */, 0);
             }, "UliSelfNack", true),
             clockEdge(Cycles(1)));
         return;
     }
 
+    // 2027 Hardware vUITT translation & ASID/preemption capability check
+    const auto &ve = vuitt[logical_dst];
+    if (!ve.valid || ve.asid != su.asid) {
+        stats.vUittAsidNacks++;
+        stats.respsNack++;
+        stats.respBytes += 8;
+        Cycles nack_lat = std::max(Cycles(1), vuliLookupLatency);
+        schedule(new EventFunctionWrapper(
+            [this, src_core, logical_dst]() {
+                deliverResp(logical_dst, src_core, 1 /* NACK */, 0);
+            }, "UliAsidNack", true),
+            clockEdge(nack_lat));
+        return;
+    }
+
+    if (curCycle() < ve.preemptUntil) {
+        stats.vUittPreemptNacks++;
+        stats.respsNack++;
+        stats.respBytes += 8;
+        Cycles nack_lat = std::max(Cycles(1), vuliLookupLatency);
+        schedule(new EventFunctionWrapper(
+            [this, src_core, logical_dst]() {
+                deliverResp(logical_dst, src_core, 1 /* NACK */, 0);
+            }, "UliPreemptNack", true),
+            clockEdge(nack_lat));
+        return;
+    }
+
+    int dst_core = ve.physCore;
+    stats.vUittHits++;
+
     int hops = 0;
-    Cycles lat = routeMessage(src_core, dst_core, 0 /* VC0 = req */, hops);
+    Cycles lat = routeMessage(src_core, dst_core, 0 /* VC0 = req */, hops) +
+                 vuliLookupLatency;
     schedule(new EventFunctionWrapper(
         [this, src_core, dst_core, payload]() {
             deliverReq(src_core, dst_core, payload);
@@ -175,8 +270,15 @@ UliNetwork::deliverReq(int src, int dst, uint64_t payload)
     ThreadContext *tc = cpu ? cpu->getContext(0) : nullptr;
 
     bool can_accept = false;
-    if (tc && tc->status() == ThreadContext::Active && !du.reqBufValid &&
-        !du.inHandler) {
+    // Also re-check ASID and preemption status at delivery time (handles
+    // in-flight race when OS preempts victim while steal packet is in NoC)
+    bool preempted_in_flight =
+        (dst >= 0 && dst < static_cast<int>(vuitt.size()) &&
+         curCycle() < vuitt[dst].preemptUntil);
+    if (preempted_in_flight) {
+        stats.vUittPreemptNacks++;
+    } else if (tc && tc->status() == ThreadContext::Active &&
+               !du.reqBufValid && !du.inHandler && du.asid == units[src].asid) {
         STATUS status = tc->readMiscRegNoEffect(MISCREG_STATUS);
         uint64_t ie = tc->readMiscReg(MISCREG_IE);
         Addr utvec = tc->readMiscRegNoEffect(MISCREG_UTVEC);

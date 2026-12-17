@@ -1,14 +1,8 @@
 /*
  * Cycle-Accurate Inter-Processor User-Level Interrupt (ULI) Mesh Network
- * and Per-Core ULI Hardware Unit for Direct Task Stealing (DTS).
- *
- * Models the ISCA 2020 hardware specification:
- *   - R x C 2D mesh with XY routing
- *   - 2 virtual channels (VC0 = Request, VC1 = Response) for deadlock freedom
- *   - Configurable channel latency (1 cycle) and router latency (1 cycle)
- *   - Single-word messages with per-link contention/buffering tracking
- *   - Per-core ULI hardware unit with 1-entry request buffer and 1-entry
- *     response buffer; replies with NACK when ULI is disabled or buffer full
+ * and Per-Core Virtualized ULI Hardware Unit (vUITT / AIA / UINTR-class)
+ * for Direct Task Stealing (DTS / vDTS) on Monolithic and Multi-Chiplet UCIe
+ * big.TINY Systems.
  */
 
 #ifndef __DEV_RISCV_ULI_NETWORK_HH__
@@ -58,8 +52,18 @@ class UliNetwork : public ClockedObject
   private:
     static UliNetwork *_instance;
 
+    struct VuittEntry
+    {
+        bool valid = true;
+        uint16_t asid = 1;
+        int physCore = 0;
+        Cycles preemptUntil = Cycles(0);
+    };
+
     struct CoreUliUnit
     {
+        uint16_t asid = 1;
+
         bool reqBufValid = false;
         uint32_t reqBufSrc = 0;
         uint64_t reqBufPayload = 0;
@@ -77,15 +81,26 @@ class UliNetwork : public ClockedObject
         Tick handlerEnterTick = 0;
     };
 
-    [[maybe_unused]] int numRows;
+    int numRows;
     int numCols;
     Cycles channelLatency;
     Cycles routerLatency;
+
+    // 2027 Multi-Chiplet UCIe & Virtualization parameters
+    int chipletRows;
+    int chipletCols;
+    Cycles ucieLatency;
+    Cycles vuliLookupLatency;
+    Cycles sharedNocExtraCycles;
+    Cycles preemptIntervalCycles;
+    Cycles preemptDurationCycles;
+    size_t nextPreemptVictim = 0;
 
     std::vector<BaseCPU *> cpus;
     std::vector<int> routerIds;
     std::unordered_set<int> bigCoreIds;
     std::vector<CoreUliUnit> units;
+    std::vector<VuittEntry> vuitt;
 
     // Per-link occupancy: [node][dir (0=E,1=W,2=S,3=N)][vc (0=req,1=resp)]
     std::vector<Cycles> linkFreeCycle;
@@ -98,6 +113,7 @@ class UliNetwork : public ClockedObject
     Cycles routeMessage(int src, int dst, int vc, int &hops_out);
     void deliverReq(int src, int dst, uint64_t payload);
     void deliverResp(int src, int dst, uint32_t status, uint64_t payload);
+    void triggerPeriodicPreemption();
 
     struct UliStats : public statistics::Group
     {
@@ -119,6 +135,11 @@ class UliNetwork : public ClockedObject
         statistics::Scalar handlersCompleted;
         statistics::Scalar reqBytes;
         statistics::Scalar respBytes;
+        // 2027 vUITT & UCIe counters
+        statistics::Scalar vUittHits;
+        statistics::Scalar vUittPreemptNacks;
+        statistics::Scalar vUittAsidNacks;
+        statistics::Scalar ucieCrossings;
     } stats;
 };
 

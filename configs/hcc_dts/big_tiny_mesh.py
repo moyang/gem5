@@ -2,29 +2,16 @@
 """
 big.TINY Manycore System Simulation Configuration for gem5 v26
 
-Implements the hardware architectures evaluated in:
-  Moyang Wang, Tuan Ta, Lin Cheng, and Christopher Batten,
-  "Efficiently Supporting Dynamic Task Parallelism on Heterogeneous
-   Cache-Coherent Systems", ISCA 2020.
-
-Additionally supports direct comparison against gem5's production-grade
-Arm AMBA 5 CHI coherence protocol (`bt_chi`, `o3x8_chi`) on the exact same
-big.TINY 8x8 / 8x32 Garnet 3.0 mesh topology.
-
-Supported --config modes:
-  serial_io       : 1 Tiny in-order core (4KB L1I/L1D, MESI)
-  o3x1            : 1 Big O3 core (64KB L1I/L1D, MESI)
-  o3x4            : 4 Big O3 cores (64KB L1I/L1D, MESI)
-  o3x8            : 8 Big O3 cores (64KB L1I/L1D, MESI)
-  o3x8_chi        : 8 Big O3 cores (64KB L1I/L1D, Arm AMBA 5 CHI)
-  bt_mesi         : 4 Big + N Tiny cores, full-system MESI
-  bt_chi          : 4 Big + N Tiny cores, full-system Arm AMBA 5 CHI
-  bt_hcc_dnv      : 4 Big (MESI) + N Tiny (DeNovoSync)
-  bt_hcc_gwt      : 4 Big (MESI) + N Tiny (GPU-WT)
-  bt_hcc_gwb      : 4 Big (MESI) + N Tiny (GPU-WB)
-  bt_hcc_dts_dnv  : 4 Big (MESI) + N Tiny (DeNovoSync) + ULI/DTS
-  bt_hcc_dts_gwt  : 4 Big (MESI) + N Tiny (GPU-WT) + ULI/DTS
-  bt_hcc_dts_gwb  : 4 Big (MESI) + N Tiny (GPU-WB) + ULI/DTS
+Supports both the ISCA 2020 monolithic big.TINY architectures and the
+2027 extensions:
+  - RISC-V Zacas (amocas.w/d) remote atomic CAS at L2 / CHI HN-F
+  - Pipelined 4-stage in-order Tiny cores (RiscvMinorCPU) alongside
+    legacy TimingSimpleCPU for direct microarchitecture comparison
+  - Virtualized, ASID-checked vDTS (vUITT / AIA / UINTR-class latency &
+    OS preemption NACK modeling)
+  - Symmetric multi-chiplet UCIe die-to-die package modeling across both
+    Garnet 3.0 coherence traffic (HCC_Two_Level and Arm AMBA 5 CHI) and
+    the vULI task-stealing interconnect.
 """
 
 import argparse
@@ -43,7 +30,7 @@ if CONFIGS_ROOT not in sys.path:
 
 
 def make_big_o3_cpu(cpu_id, clk_domain):
-    """Table II Big Core: 4-way O3, 16-entry LQ/SQ, 128 PhysReg, 128 ROB."""
+    """Big Core: 4-way O3, 16-entry LQ/SQ, 128 PhysReg, 128 ROB."""
     cpu = RiscvO3CPU(
         cpu_id=cpu_id,
         clk_domain=clk_domain,
@@ -65,58 +52,157 @@ def make_big_o3_cpu(cpu_id, clk_domain):
     return cpu
 
 
-def make_tiny_io_cpu(cpu_id, clk_domain):
-    """Table II Tiny Core: single-issue, in-order, 1-cycle non-memory execute."""
-    cpu = RiscvTimingSimpleCPU(
-        cpu_id=cpu_id,
-        clk_domain=clk_domain,
-    )
+def make_tiny_io_cpu(cpu_id, clk_domain, tiny_cpu_type="timing"):
+    """
+    Tiny Core:
+      - 'minor'  : 2027 single-issue 4-stage pipelined in-order RISC-V core
+                   (RiscvMinorCPU, 1-wide fetch/decode/issue/commit, 4-entry SB)
+      - 'timing' : legacy blocking single-issue in-order core (TimingSimpleCPU)
+    """
+    if tiny_cpu_type == "minor":
+        cpu = RiscvMinorCPU(
+            cpu_id=cpu_id,
+            clk_domain=clk_domain,
+            decodeInputWidth=1,
+            executeInputWidth=1,
+            executeIssueLimit=1,
+            executeCommitLimit=1,
+            executeMemoryIssueLimit=1,
+            executeMemoryCommitLimit=1,
+            executeLSQStoreBufferSize=4,
+            executeLSQTransfersQueueSize=2,
+        )
+    else:
+        cpu = RiscvTimingSimpleCPU(
+            cpu_id=cpu_id,
+            clk_domain=clk_domain,
+        )
     cpu.createInterruptController()
     return cpu
 
 
-def compute_placement(config, num_rows, num_cols):
+def compute_placement(
+    config, num_rows, num_cols, chiplet_rows=1, chiplet_cols=1
+):
     """
-    Returns (num_big, num_tiny, core_router_ids, is_big_list) matching
-    Figure 1 of the ISCA 2020 paper: big cores sit on the bottom row
-    (row = num_rows - 1) adjacent to L2 banks and DRAM controllers.
-    Core 0 is always a Big core (except serial_io) so main() runs on Big Core 0.
+    Returns (num_big, num_tiny, core_router_ids, is_big_list, l2_router_ids).
+
+    Monolithic (chiplet_rows == 1 and chiplet_cols == 1):
+      Matches Figure 1 of ISCA 2020: big cores, L2/HN-F banks, and DRAM/SN-F
+      controllers sit along the bottom row (row = num_rows - 1).
+
+    Multi-chiplet (e.g., 2x2 chiplets on 8x8 or 8x32):
+      Symmetric per-chiplet placement: each chiplet owns a contiguous slice of
+      worker IDs starting with its local Big core (so core 0 is always Big core 0
+      and worker_id // cores_per_chiplet == chiplet_id), plus an equal share of
+      L2/HN-F banks and DRAM/SN-F channels along its local bottom edge.
     """
     bottom_row = num_rows - 1
-    if config == "serial_io":
-        return 0, 1, [bottom_row * num_cols + 0], [False]
-    if config == "o3x1":
-        return 1, 0, [bottom_row * num_cols + 0], [True]
-    if config == "o3x4":
-        step = max(1, num_cols // 4)
-        routers = [bottom_row * num_cols + i * step for i in range(4)]
-        return 4, 0, routers, [True] * 4
-    if config in ("o3x8", "o3x8_chi"):
-        routers = [bottom_row * num_cols + i for i in range(min(8, num_cols))]
-        return len(routers), 0, routers, [True] * len(routers)
+    num_chiplets = chiplet_rows * chiplet_cols
 
-    # big.TINY: 4 big cores on bottom row evenly spaced, rest are tiny cores
-    num_big = 4
+    # L2 / Dir / HN-F / SN-F bank router placement (always num_cols banks total)
+    if num_chiplets == 1:
+        l2_router_ids = [bottom_row * num_cols + i for i in range(num_cols)]
+    else:
+        assert (
+            num_rows % chiplet_rows == 0 and num_cols % chiplet_cols == 0
+        ), "Mesh dimensions must be divisible by chiplet grid"
+        assert (
+            num_cols % num_chiplets == 0
+        ), "num_cols must be divisible by total number of chiplets"
+        chip_h = num_rows // chiplet_rows
+        chip_w = num_cols // chiplet_cols
+        banks_per_chip = num_cols // num_chiplets
+        l2_router_ids = []
+        for cr in range(chiplet_rows):
+            for cc in range(chiplet_cols):
+                local_bot = (cr + 1) * chip_h - 1
+                step = max(1, chip_w // banks_per_chip)
+                for b in range(banks_per_chip):
+                    c = cc * chip_w + min(chip_w - 1, b * step)
+                    l2_router_ids.append(local_bot * num_cols + c)
+
+    if config == "serial_io":
+        return 0, 1, [l2_router_ids[0]], [False], l2_router_ids
+    if config == "o3x1":
+        return 1, 0, [l2_router_ids[0]], [True], l2_router_ids
+    if config == "o3x4":
+        if num_chiplets == 1:
+            step = max(1, num_cols // 4)
+            routers = [bottom_row * num_cols + i * step for i in range(4)]
+        else:
+            chip_h = num_rows // chiplet_rows
+            chip_w = num_cols // chiplet_cols
+            routers = []
+            for cr in range(chiplet_rows):
+                for cc in range(chiplet_cols):
+                    local_bot = (cr + 1) * chip_h - 1
+                    routers.append(local_bot * num_cols + cc * chip_w)
+        return len(routers), 0, routers, [True] * len(routers), l2_router_ids
+    if config in ("o3x8", "o3x8_chi"):
+        if num_chiplets == 1:
+            routers = [bottom_row * num_cols + i for i in range(min(8, num_cols))]
+        else:
+            routers = l2_router_ids[: min(8, len(l2_router_ids))]
+        return len(routers), 0, routers, [True] * len(routers), l2_router_ids
+
+    # big.TINY placement
     total_cores = num_rows * num_cols
-    num_tiny = total_cores - num_big
-    step = num_cols // num_big
-    big_routers = [bottom_row * num_cols + i * step for i in range(num_big)]
-    big_set = set(big_routers)
-    tiny_routers = [r for r in range(total_cores) if r not in big_set]
-    core_router_ids = big_routers + tiny_routers
-    is_big_list = [True] * num_big + [False] * num_tiny
-    return num_big, num_tiny, core_router_ids, is_big_list
+    if num_chiplets == 1:
+        num_big = 4
+        num_tiny = total_cores - num_big
+        step = num_cols // num_big
+        big_routers = [bottom_row * num_cols + i * step for i in range(num_big)]
+        big_set = set(big_routers)
+        tiny_routers = [r for r in range(total_cores) if r not in big_set]
+        core_router_ids = big_routers + tiny_routers
+        is_big_list = [True] * num_big + [False] * num_tiny
+        return num_big, num_tiny, core_router_ids, is_big_list, l2_router_ids
+
+    # Multi-chiplet symmetric big.TINY: 1 Big core per chiplet (total 4 on 2x2)
+    chip_h = num_rows // chiplet_rows
+    chip_w = num_cols // chiplet_cols
+    core_router_ids = []
+    is_big_list = []
+    num_big = 0
+    num_tiny = 0
+    for cr in range(chiplet_rows):
+        for cc in range(chiplet_cols):
+            local_bot = (cr + 1) * chip_h - 1
+            big_rtr = local_bot * num_cols + cc * chip_w
+            core_router_ids.append(big_rtr)
+            is_big_list.append(True)
+            num_big += 1
+            for r in range(cr * chip_h, (cr + 1) * chip_h):
+                for c in range(cc * chip_w, (cc + 1) * chip_w):
+                    rtr = r * num_cols + c
+                    if rtr != big_rtr:
+                        core_router_ids.append(rtr)
+                        is_big_list.append(False)
+                        num_tiny += 1
+    return num_big, num_tiny, core_router_ids, is_big_list, l2_router_ids
 
 
 def build_garnet_mesh_links(
-    network, num_rows, num_cols, link_latency, router_latency, ext_bindings
+    network,
+    num_rows,
+    num_cols,
+    link_latency,
+    router_latency,
+    ext_bindings,
+    chiplet_rows=1,
+    chiplet_cols=1,
+    ucie_latency=0,
 ):
     """
     Build an R x C Garnet 3.0 2D mesh with strict XY routing (East/West link
-    weight = 1, North/South link weight = 2) and attach external controllers
-    according to ext_bindings = [(controller, router_id), ...].
+    weight = 1, North/South link weight = 2). Links crossing a chiplet
+    boundary incur link_latency + ucie_latency cycles (UCIe die-to-die bridge).
     """
     num_routers = num_rows * num_cols
+    chip_h = max(1, num_rows // max(1, chiplet_rows))
+    chip_w = max(1, num_cols // max(1, chiplet_cols))
+
     routers = [
         GarnetRouter(router_id=i, latency=router_latency)
         for i in range(num_routers)
@@ -144,6 +230,8 @@ def build_garnet_mesh_links(
             if col + 1 < num_cols:
                 east_out = col + row * num_cols
                 west_in = (col + 1) + row * num_cols
+                crosses = (col // chip_w) != ((col + 1) // chip_w)
+                lat = link_latency + (ucie_latency if crosses else 0)
                 int_links.append(
                     GarnetIntLink(
                         link_id=link_count,
@@ -151,7 +239,7 @@ def build_garnet_mesh_links(
                         dst_node=routers[west_in],
                         src_outport="East",
                         dst_inport="West",
-                        latency=link_latency,
+                        latency=lat,
                         weight=1,
                     )
                 )
@@ -163,7 +251,7 @@ def build_garnet_mesh_links(
                         dst_node=routers[east_out],
                         src_outport="West",
                         dst_inport="East",
-                        latency=link_latency,
+                        latency=lat,
                         weight=1,
                     )
                 )
@@ -175,6 +263,8 @@ def build_garnet_mesh_links(
             if row + 1 < num_rows:
                 north_out = col + row * num_cols
                 south_in = col + (row + 1) * num_cols
+                crosses = (row // chip_h) != ((row + 1) // chip_h)
+                lat = link_latency + (ucie_latency if crosses else 0)
                 int_links.append(
                     GarnetIntLink(
                         link_id=link_count,
@@ -182,7 +272,7 @@ def build_garnet_mesh_links(
                         dst_node=routers[south_in],
                         src_outport="North",
                         dst_inport="South",
-                        latency=link_latency,
+                        latency=lat,
                         weight=2,
                     )
                 )
@@ -194,7 +284,7 @@ def build_garnet_mesh_links(
                         dst_node=routers[north_out],
                         src_outport="South",
                         dst_inport="North",
-                        latency=link_latency,
+                        latency=lat,
                         weight=2,
                     )
                 )
@@ -281,13 +371,13 @@ def build_garnet_mesh_links(
 
 
 def build_hcc_ruby(
-    system, cpus, is_big_list, core_router_ids, tiny_mode, args
+    system, cpus, is_big_list, core_router_ids, l2_router_ids, tiny_mode, args
 ):
     """Build HCC_Two_Level Ruby memory system on Garnet 3.0 mesh."""
     num_rows = args.mesh_rows
     num_cols = args.mesh_cols
-    num_l2 = num_cols
-    num_dirs = num_cols
+    num_l2 = len(l2_router_ids)
+    num_dirs = len(l2_router_ids)
     l2_bits = int(math.log2(num_l2))
     block_size_bits = int(math.log2(args.cacheline_size))
 
@@ -383,10 +473,9 @@ def build_hcc_ruby(
         l1_cntrls.append(l1_cntrl)
         ext_bindings.append((l1_cntrl, router_id))
 
-    # Shared banked L2 cache (512KB per bank, 8-way, 1 per mesh column on bottom row)
-    bottom_row = num_rows - 1
+    # Shared banked L2 cache (512KB per bank, 8-way)
     l2_index_start = block_size_bits + l2_bits
-    for i in range(num_l2):
+    for i, rtr_id in enumerate(l2_router_ids):
         l2_cache = RubyCache(
             size=args.l2_bank_size,
             assoc=8,
@@ -420,14 +509,13 @@ def build_hcc_ruby(
         l2_cntrl.responseToL2Cache.in_port = network.out_port
 
         l2_cntrls.append(l2_cntrl)
-        ext_bindings.append((l2_cntrl, bottom_row * num_cols + i))
+        ext_bindings.append((l2_cntrl, rtr_id))
 
-    # Banked Directory + Main Memory Controllers (1 per column on bottom row)
-    # 2 GB/s per controller -> 16 GB/s for 8 columns (Table II), 64 GB/s for 32 cols (Table V)
+    # Banked Directory + Main Memory Controllers
     dir_bits = int(math.log2(num_dirs))
     mem_range = system.mem_ranges[0]
     mem_cntrls = []
-    for i in range(num_dirs):
+    for i, rtr_id in enumerate(l2_router_ids):
         addr_range = AddrRange(
             mem_range.start,
             size=mem_range.size(),
@@ -465,7 +553,7 @@ def build_hcc_ruby(
         mem_cntrls.append(mem_ctrl)
 
         dir_cntrls.append(dir_cntrl)
-        ext_bindings.append((dir_cntrl, bottom_row * num_cols + i))
+        ext_bindings.append((dir_cntrl, rtr_id))
 
     system.mem_ctrls = mem_cntrls
 
@@ -476,6 +564,9 @@ def build_hcc_ruby(
         link_latency=1,
         router_latency=1,
         ext_bindings=ext_bindings,
+        chiplet_rows=args.chiplet_rows,
+        chiplet_cols=args.chiplet_cols,
+        ucie_latency=args.ucie_latency,
     )
 
     ruby_system.num_of_sequencers = len(cpus)
@@ -483,18 +574,19 @@ def build_hcc_ruby(
     system.system_port = ruby_system.sys_port_proxy.in_ports
 
 
-def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
+def build_chi_ruby(
+    system, cpus, is_big_list, core_router_ids, l2_router_ids, args
+):
     """
     Build gem5's production Arm AMBA 5 CHI coherence protocol on the exact
-    same big.TINY 8x8 / 8x32 Garnet 3.0 mesh topology (private L1I/L1D RN-Fs,
-    shared banked 512KB HN-F L2 with directory/snoop filter, banked SN-F DRAM).
+    same big.TINY monolithic or multi-chiplet Garnet 3.0 mesh topology.
     """
     from ruby import CHI_config
 
     num_rows = args.mesh_rows
     num_cols = args.mesh_cols
-    num_hnf = num_cols
-    num_snf = num_cols
+    num_hnf = len(l2_router_ids)
+    num_snf = len(l2_router_ids)
     block_size_bits = int(math.log2(args.cacheline_size))
 
     ruby_system = RubySystem()
@@ -513,8 +605,6 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
     )
     ruby_system.network = network
 
-    # Configure CHI data channel size to 64B (1 CHI DAT message per cache line;
-    # Garnet 3.0 ni_flit_size=16 still packetizes each 72B message into 5 flits)
     CHI_config.NoC_Params.network = "garnet"
     CHI_config.NoC_Params.data_width = 64
     CHI_config.NoC_Params.cntrl_msg_size = 8
@@ -547,7 +637,6 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
             CustomL1D,
             args.cacheline_size,
         )
-        # Set 1-cycle L1 response/request latencies and generous TBEs for 64 cores
         for c in rnf.getAllControllers():
             c.data_channel_size = 64
             c.number_of_TBEs = 32
@@ -562,8 +651,7 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
         setattr(ruby_system, f"rnf_{i}", rnf)
         rnfs.append(rnf)
 
-    # Shared banked HN-F L2 cache (512KB per bank, 8-way, bottom row)
-    bottom_row = num_rows - 1
+    # Shared banked HN-F L2 cache (512KB per bank, 8-way)
     hnf_list = list(range(num_hnf))
     CHI_config.CHI_HNF.createAddrRanges(
         system.mem_ranges, args.cacheline_size, hnf_list
@@ -577,7 +665,7 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
 
     hnfs = []
     hnf_cntrls = []
-    for i in range(num_hnf):
+    for i, rtr_id in enumerate(l2_router_ids):
         hnf = CHI_config.CHI_HNF(i, ruby_system, CustomHNFCache, None)
         c = hnf.getAllControllers()[0]
         c.data_channel_size = 64
@@ -587,14 +675,14 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
         setattr(ruby_system, f"hnf_{i}", hnf)
         hnfs.append(hnf)
         hnf_cntrls.append(c)
-        ext_bindings.append((c, bottom_row * num_cols + i))
+        ext_bindings.append((c, rtr_id))
 
-    # Banked SN-F DRAM controllers (2GB/s per channel, bottom row)
+    # Banked SN-F DRAM controllers
     snf_bits = int(math.log2(num_snf))
     mem_range = system.mem_ranges[0]
     mem_cntrls = []
     snf_cntrls = []
-    for i in range(num_snf):
+    for i, rtr_id in enumerate(l2_router_ids):
         addr_range = AddrRange(
             mem_range.start,
             size=mem_range.size(),
@@ -614,11 +702,10 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
         c.transitions_per_cycle = 32
         setattr(ruby_system, f"snf_{i}", snf)
         snf_cntrls.append(c)
-        ext_bindings.append((c, bottom_row * num_cols + i))
+        ext_bindings.append((c, rtr_id))
 
     system.mem_ctrls = mem_cntrls
 
-    # Connect downstream destinations: RN-F -> HN-F -> SN-F
     for rnf in rnfs:
         rnf.setDownstream(hnf_cntrls)
     for hnf in hnfs:
@@ -631,6 +718,9 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
         link_latency=1,
         router_latency=1,
         ext_bindings=ext_bindings,
+        chiplet_rows=args.chiplet_rows,
+        chiplet_cols=args.chiplet_cols,
+        ucie_latency=args.ucie_latency,
     )
 
     ruby_system.num_of_sequencers = len(all_sequencers)
@@ -640,7 +730,7 @@ def build_chi_ruby(system, cpus, is_big_list, core_router_ids, args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="big.TINY HCC/DTS/MESI/CHI Simulation Runner"
+        description="big.TINY HCC/vDTS/MESI/CHI Simulation Runner"
     )
     parser.add_argument(
         "--config",
@@ -673,12 +763,37 @@ def main():
     parser.add_argument("--mem-size", default="4GB")
     parser.add_argument("--cpu-clock", default="2GHz")
     parser.add_argument("--max-ticks", type=int, default=0)
+
+    # 2027 Extensions: Pipelined Tiny Core, Multi-Chiplet UCIe, Virtualized vDTS
+    parser.add_argument(
+        "--tiny-cpu",
+        choices=["timing", "minor"],
+        default="timing",
+        help="Tiny core microarchitecture ('minor' = 4-stage pipelined, 'timing' = legacy blocking)",
+    )
+    parser.add_argument("--chiplet-rows", type=int, default=1)
+    parser.add_argument("--chiplet-cols", type=int, default=1)
+    parser.add_argument("--ucie-latency", type=int, default=0)
+    parser.add_argument("--vuli-lookup-latency", type=int, default=0)
+    parser.add_argument("--shared-noc-extra-cycles", type=int, default=0)
+    parser.add_argument("--preempt-interval", type=int, default=0)
+    parser.add_argument("--preempt-duration", type=int, default=5000)
+
     args = parser.parse_args()
 
-    num_big, num_tiny, core_router_ids, is_big_list = compute_placement(
-        args.config, args.mesh_rows, args.mesh_cols
+    (
+        num_big,
+        num_tiny,
+        core_router_ids,
+        is_big_list,
+        l2_router_ids,
+    ) = compute_placement(
+        args.config,
+        args.mesh_rows,
+        args.mesh_cols,
+        args.chiplet_rows,
+        args.chiplet_cols,
     )
-    total_cpus = num_big + num_tiny
 
     system = System()
     system.clk_domain = SrcClockDomain(
@@ -694,13 +809,15 @@ def main():
         if is_big:
             cpus.append(make_big_o3_cpu(i, system.clk_domain))
         else:
-            cpus.append(make_tiny_io_cpu(i, system.clk_domain))
+            cpus.append(make_tiny_io_cpu(i, system.clk_domain, args.tiny_cpu))
     system.cpu = cpus
 
     # Select coherence protocol
     is_chi = args.config in ("bt_chi", "o3x8_chi")
     if is_chi:
-        build_chi_ruby(system, cpus, is_big_list, core_router_ids, args)
+        build_chi_ruby(
+            system, cpus, is_big_list, core_router_ids, l2_router_ids, args
+        )
     else:
         tiny_mode_map = {
             "serial_io": 0,
@@ -720,12 +837,12 @@ def main():
             cpus,
             is_big_list,
             core_router_ids,
+            l2_router_ids,
             tiny_mode_map[args.config],
             args,
         )
 
-    # Attach ULI mesh hardware for DTS configs (and always instantiate so
-    # CSR_ULI_CORE_ID works cleanly across all runs)
+    # Attach ULI / vDTS mesh hardware
     big_core_ids = [i for i, b in enumerate(is_big_list) if b]
     system.uli_network = UliNetwork(
         clk_domain=system.clk_domain,
@@ -736,6 +853,13 @@ def main():
         cpus=cpus,
         big_core_ids=big_core_ids,
         router_ids=core_router_ids,
+        chiplet_rows=args.chiplet_rows,
+        chiplet_cols=args.chiplet_cols,
+        ucie_latency=args.ucie_latency,
+        vuli_lookup_latency=args.vuli_lookup_latency,
+        shared_noc_extra_cycles=args.shared_noc_extra_cycles,
+        preempt_interval_cycles=args.preempt_interval,
+        preempt_duration_cycles=args.preempt_duration,
     )
 
     # Configure SE-mode RISC-V Linux workload
@@ -750,10 +874,15 @@ def main():
     root = Root(full_system=False, system=system)
     m5.instantiate()
 
+    chip_desc = (
+        f"{args.chiplet_rows}x{args.chiplet_cols} chiplets (UCIe={args.ucie_latency}c)"
+        if args.chiplet_rows * args.chiplet_cols > 1
+        else "monolithic"
+    )
     print(
-        f"[big.TINY] Starting {args.config}: {num_big} big + {num_tiny} tiny "
-        f"({args.mesh_rows}x{args.mesh_cols} mesh, "
-        f"{'CHI' if is_chi else 'HCC_Two_Level'})"
+        f"[big.TINY] Starting {args.config}: {num_big} big + {num_tiny} tiny ({args.tiny_cpu}) "
+        f"({args.mesh_rows}x{args.mesh_cols} {chip_desc}, "
+        f"{'CHI' if is_chi else 'HCC_Two_Level'}, vUITT={args.vuli_lookup_latency}c)"
     )
     if args.max_ticks > 0:
         exit_event = m5.simulate(args.max_ticks)

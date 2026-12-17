@@ -1429,12 +1429,14 @@ decode QUADRANT default Unknown::unknown() {
                         }}, mem_flags=[CACHE_BLOCK_ZERO]);
                         0x10: hcc_inval_all({{
                             Mem = 0;
-                        }}, mem_flags=[INVALIDATE, DST_POC, WHOLE_CACHE],
+                        }}, mem_flags=[INVALIDATE, DST_POC, WHOLE_CACHE,
+                                       RELEASE, STRICT_ORDER],
                             inst_flags=[IsReadBarrier, IsWriteBarrier,
                                         IsNonSpeculative, IsSerializeAfter]);
                         0x11: hcc_flush_all({{
                             Mem = 0;
-                        }}, mem_flags=[CLEAN, INVALIDATE, DST_POC, WHOLE_CACHE],
+                        }}, mem_flags=[CLEAN, INVALIDATE, DST_POC, WHOLE_CACHE,
+                                       RELEASE, STRICT_ORDER],
                             inst_flags=[IsReadBarrier, IsWriteBarrier,
                                         IsNonSpeculative, IsSerializeAfter]);
                     }
@@ -2113,6 +2115,20 @@ decode QUADRANT default Unknown::unknown() {
                                       *b = htole(new_data);
                                   });
                 }}, mem_flags=ATOMIC_RETURN_OP);
+                0x5: AtomicMemOp::amocas_w({{
+                    Rd_sd = Mem_sw;
+                }}, {{
+                    uint32_t expected_val = static_cast<uint32_t>(Rd_sd);
+                    TypedAtomicOpFunctor<uint32_t> *amo_op =
+                          new AtomicGeneric3Op<uint32_t>(expected_val, Rs2_uw,
+                                  [](uint32_t* b, uint32_t expected,
+                                     uint32_t desired){
+                                      uint32_t mem_data = letoh(*b);
+                                      if (mem_data == expected) {
+                                          *b = htole(desired);
+                                      }
+                                  });
+                }}, mem_flags=ATOMIC_RETURN_OP);
                 0x8: AtomicMemOp::amoor_w({{
                     Rd_sd = Mem_sw;
                 }}, {{
@@ -2217,6 +2233,20 @@ decode QUADRANT default Unknown::unknown() {
                                          uint64_t mem_data = letoh(*b);
                                          uint64_t new_data = mem_data ^ a;
                                          *b = htole(new_data);
+                                     });
+                    }}, mem_flags=ATOMIC_RETURN_OP);
+                    0x5: AtomicMemOp::amocas_d({{
+                        Rd_sd = Mem_sd;
+                    }}, {{
+                        uint64_t expected_val = static_cast<uint64_t>(Rd_sd);
+                        TypedAtomicOpFunctor<uint64_t> *amo_op =
+                              new AtomicGeneric3Op<uint64_t>(expected_val, Rs2_ud,
+                                     [](uint64_t* b, uint64_t expected,
+                                        uint64_t desired){
+                                         uint64_t mem_data = letoh(*b);
+                                         if (mem_data == expected) {
+                                             *b = htole(desired);
+                                         }
                                      });
                     }}, mem_flags=ATOMIC_RETURN_OP);
                     0x8: AtomicMemOp::amoor_d({{

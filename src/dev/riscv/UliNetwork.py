@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Cornell University / HCC-DTS gem5 Reproduction
+# Copyright (c) 2026 HCC-vDTS gem5 Infrastructure
 # All rights reserved.
 
 from m5.objects.ClockedObject import ClockedObject
@@ -21,4 +21,25 @@ class UliNetwork(ClockedObject):
     )
     router_ids = VectorParam.Int(
         [], "Physical mesh router ID for each CPU (defaults to 0..N-1)"
+    )
+
+    # 2027 Multi-Chiplet UCIe Die-to-Die Bridge Parameters
+    chiplet_rows = Param.Int(1, "Number of chiplets along mesh rows")
+    chiplet_cols = Param.Int(1, "Number of chiplets along mesh columns")
+    ucie_latency = Param.Cycles(
+        0, "Additional UCIe die-to-die link crossing latency in cycles"
+    )
+
+    # 2027 Virtualized ULI (vUITT / AIA / UINTR-class) Parameters
+    vuli_lookup_latency = Param.Cycles(
+        0, "Hardware vUITT / UPID virtualization lookup and delivery latency"
+    )
+    shared_noc_extra_cycles = Param.Cycles(
+        0, "Extra per-hop contention delay when sharing a VC on the main NoC"
+    )
+    preempt_interval_cycles = Param.Cycles(
+        0, "Periodic OS preemption interval (0 = disabled)"
+    )
+    preempt_duration_cycles = Param.Cycles(
+        5000, "Duration a preempted worker's vUITT entry remains invalid"
     )

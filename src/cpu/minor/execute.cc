@@ -1687,7 +1687,7 @@ Execute::checkInterrupts(BranchData& branch, bool& interrupted)
          *  straighaway so this is different from took_interrupt */
         bool thread_interrupted = false;
 
-        if (FullSystem && cpu.getInterruptController(tid)) {
+        if (cpu.getInterruptController(tid)) {
             /* This is here because it seems that after drainResume the
              * interrupt controller isn't always set */
             thread_interrupted = executeInfo[tid].drainState == NotDraining &&
@@ -1715,7 +1715,7 @@ Execute::checkInterrupts(BranchData& branch, bool& interrupted)
 bool
 Execute::hasInterrupt(ThreadID thread_id)
 {
-    if (FullSystem && cpu.getInterruptController(thread_id)) {
+    if (cpu.getInterruptController(thread_id)) {
         return executeInfo[thread_id].drainState == NotDraining &&
                isInterrupted(thread_id);
     }

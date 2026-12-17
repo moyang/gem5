@@ -153,3 +153,24 @@ During bring-up on macOS ARM64 and 64/256-core RV64GC SE mode, we fixed four gen
 - **Benchmarks**:
   - All 5 Cilk-5 benchmarks (`tests/hcc_dts/benchmarks/cilk5_benchmarks.cpp`): `cs` (cilksort), `lu` (blocked LU), `mm` (recursive matrix multiply), `mt` (recursive matrix transpose), `nq` (N-Queens).
   - All 8 Ligra graph benchmarks (`tests/hcc_dts/benchmarks/ligra_benchmarks.cpp`) on a deterministic RMAT CSR generator: `bc` (Betweenness Centrality), `bf` (Bellman-Ford), `bfs` (BFS), `bfsbv` (BFS-BitVector), `cc` (Connected Components), `mis` (deterministic Maximal Independent Set), `radii` (Graph Radii), `tc` (Triangle Counting).
+
+---
+
+## 4. 2027 Architectural Extensions (`hcc-vdts-isca2027` Branch)
+
+To evaluate Heterogeneous Cache Coherence and Virtualized Direct Task Stealing (`vDTS`) against modern 2027 baselines and multi-chiplet packages, this branch adds five hardware extensions on top of the base `HCC_Two_Level` + `CHI` infrastructure:
+
+1. **Ratified RISC-V `Zacas` Remote Atomic CAS (`src/arch/riscv/isa/decoder.isa`)**:
+   - Implements `amocas.w` and `amocas.d` (`opcode=0x2f`, `funct5=0x05`) via `AtomicGeneric3Op<uint32_t/uint64_t>` with consistent `Rd_sd` register handling.
+   - Executes directly at the Arm AMBA 5 CHI Home Node (`AtomicLoad` at `CHI_HNF`) and the `HCC_Two_Level` shared L2 (`HCC_AMO`), enabling lock-free Chase-Lev + `Zacas` baselines.
+2. **Pipelined `RiscvMinorCPU` Tiny Cores & Synchronous CMO Store-Buffer Drain (`src/cpu/minor/execute.cc`, `src/arch/riscv/isa/decoder.isa`, `src/cpu/o3/inst_queue.cc`)**:
+   - Enables SE-mode `INT_SOFTWARE_USER` ULI delivery inside `MinorCPU` (`src/cpu/minor/execute.cc`).
+   - Adds `RELEASE, STRICT_ORDER` flags to `hcc_inval_all` and `hcc_flush_all` (`decoder.isa`) so `MinorCPU`'s 4-entry store buffer drains completely to Ruby before executing whole-L1D cache maintenance operations and awaits L2 `WB_Ack` completion before retiring subsequent CSR writes.
+   - Fixes an O3 `InstructionQueue::doSquash` bug (`!squashed_inst->isNonSpeculative()` in `src/cpu/o3/inst_queue.cc`) when speculatively squashing non-speculative full-barrier CMOs.
+   - Exposed via `--tiny-cpu {minor,timing}` in `configs/hcc_dts/big_tiny_mesh.py`.
+3. **Virtualized Direct Task Stealing (`vDTS` / `vUITT$` / `UPID`) (`src/dev/riscv/{UliNetwork.py,uli_network.{hh,cc}}`)**:
+   - Models configurable `vUITT$` / posted-interrupt delivery latency (`--vuli-lookup-latency`, 0–300 cycles), shared-NoC VC contention (`--shared-noc-extra-cycles`), and periodic OS preemption `UPID.SN=1` steal-NACK windows (`--preempt-interval`, `--preempt-duration`).
+   - Tracks `vUittHits`, `vUittPreemptNacks`, `vUittAsidNacks`, and `ucieCrossings` in `stats.txt`.
+4. **Symmetric Multi-Chiplet UCIe 2.0 Packages (`configs/hcc_dts/big_tiny_mesh.py`)**:
+   - Supports arbitrary $R_c \times C_c$ chiplet grids via `--chiplet-rows`, `--chiplet-cols`, and `--ucie-latency` (default 20 cycles = 10 ns at 2 GHz for UCIe 2.0 die-to-die bridges).
+   - Places 1 Big O3 core, $N/C - 1$ Tiny cores, $L2/C$ L2/HN-F banks, and $M/C$ DRAM/SN-F channels symmetrically on each chiplet with contiguous per-chiplet worker IDs, automatically adding `--ucie-latency` to all inter-chiplet Garnet 3.0 and `vULI` bridge links.
