@@ -96,6 +96,10 @@ class Sequencer : public RubyPort
     void writeCallbackScFail(Addr address,
                         DataBlock& data);
 
+    void writeCallbackScRemote(Addr address, DataBlock& data,
+                               bool success, bool externalHit = true,
+                               MachineType mach = MachineType_L2Cache);
+
     // Public Methods
     virtual void wakeup(); // Used only for deadlock detection
     void resetStats() override;
@@ -192,6 +196,10 @@ class Sequencer : public RubyPort
     void completeHitCallback(std::vector<PacketPtr>& list);
     void invL1Callback();
     void invL1();
+    void hccInvAllCallback(int invalidated_lines);
+    void hccFlushLineCallback();
+    void hccFlushL1();
+    void hccCompleteSync();
 
     RequestStatus makeRequest(PacketPtr pkt) override;
     virtual bool empty() const;
@@ -308,6 +316,24 @@ class Sequencer : public RubyPort
     int m_num_pending_invs;
 
     PacketPtr m_cache_inv_pkt;
+
+    // Heterogeneous Cache Coherence (HCC) state
+    int m_hcc_coherence_mode;
+    PacketPtr m_hcc_sync_pkt;
+    int m_num_pending_hcc_flushes;
+    Cycles m_hcc_sync_start;
+    bool m_hcc_sync_is_flush;
+    EventFunctionWrapper hccSyncNoopEvent;
+
+    struct HccStats : public statistics::Group
+    {
+        HccStats(statistics::Group *parent);
+        statistics::Scalar invOps;
+        statistics::Scalar invLines;
+        statistics::Scalar flushOps;
+        statistics::Scalar flushLines;
+        statistics::Scalar flushCycles;
+    } hccStats;
 
     CacheMemory* m_dataCache_ptr;
 

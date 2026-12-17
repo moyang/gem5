@@ -63,8 +63,25 @@ namespace gem5
 namespace ruby
 {
 
+Sequencer::HccStats::HccStats(statistics::Group *parent)
+    : statistics::Group(parent, "hcc"),
+      ADD_STAT(invOps, "Number of HCC whole-L1D invalidate operations"),
+      ADD_STAT(invLines, "Number of L1D clean lines invalidated by HCC"),
+      ADD_STAT(flushOps, "Number of HCC whole-L1D flush operations"),
+      ADD_STAT(flushLines, "Number of L1D dirty lines flushed by HCC"),
+      ADD_STAT(flushCycles, "Total cycles stalled on HCC L1D flushes")
+{}
+
 Sequencer::Sequencer(const Params &p)
-    : RubyPort(p), m_IncompleteTimes(MachineType_NUM),
+    : RubyPort(p),
+      m_hcc_coherence_mode(p.hcc_coherence_mode),
+      m_hcc_sync_pkt(nullptr),
+      m_num_pending_hcc_flushes(0),
+      m_hcc_sync_start(0),
+      m_hcc_sync_is_flush(false),
+      hccSyncNoopEvent([this]{ hccCompleteSync(); }, "HCC sync noop"),
+      hccStats(this),
+      m_IncompleteTimes(MachineType_NUM),
       deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check")
 {
     m_outstanding_count = 0;
@@ -460,6 +477,37 @@ Sequencer::writeCallbackScFail(Addr address, DataBlock& data)
 {
     llscClearMonitor(address);
     writeCallback(address, data);
+}
+
+void
+Sequencer::writeCallbackScRemote(Addr address, DataBlock& data,
+                                 bool success, bool externalHit,
+                                 MachineType mach)
+{
+    assert(address == makeLineAddress(address));
+    assert(m_RequestTable.find(address) != m_RequestTable.end());
+    auto &seq_req_list = m_RequestTable[address];
+    assert(!seq_req_list.empty());
+
+    SequencerRequest &seq_req = seq_req_list.front();
+    assert(seq_req.m_type == RubyRequestType_Store_Conditional);
+
+    llscClearMonitor(address);
+    seq_req.pkt->req->setExtraData(success ? 1 : 0);
+
+    recordMissLatency(&seq_req, success, mach, externalHit,
+                      Cycles(0), Cycles(0), Cycles(0));
+    markRemoved();
+    hitCallback(&seq_req, data, success, mach, externalHit, -1,
+                Cycles(0), Cycles(0), Cycles(0), false);
+    seq_req_list.pop_front();
+
+    if (!seq_req_list.empty()) {
+        SequencerRequest &next_req = seq_req_list.front();
+        issueRequest(next_req.pkt, next_req.m_second_type);
+    } else {
+        m_RequestTable.erase(address);
+    }
 }
 
 void
@@ -988,11 +1036,76 @@ Sequencer::invL1()
             m_num_pending_invs);
 }
 
+void
+Sequencer::hccCompleteSync()
+{
+    assert(m_hcc_sync_pkt != nullptr);
+    if (m_hcc_sync_is_flush) {
+        hccStats.flushCycles += (curCycle() - m_hcc_sync_start);
+    }
+    std::vector<PacketPtr> pkt_list { m_hcc_sync_pkt };
+    m_hcc_sync_pkt = nullptr;
+    m_hcc_sync_is_flush = false;
+    completeHitCallback(pkt_list);
+}
+
+void
+Sequencer::hccInvAllCallback(int invalidated_lines)
+{
+    assert(m_hcc_sync_pkt != nullptr);
+    hccStats.invLines += invalidated_lines;
+    hccCompleteSync();
+}
+
+void
+Sequencer::hccFlushLineCallback()
+{
+    assert(m_hcc_sync_pkt != nullptr && m_num_pending_hcc_flushes > 0);
+    hccStats.flushLines++;
+    m_num_pending_hcc_flushes--;
+    if (m_num_pending_hcc_flushes == 0) {
+        hccCompleteSync();
+    }
+}
+
+void
+Sequencer::hccFlushL1()
+{
+    assert(m_dataCache_ptr != nullptr);
+    assert(m_num_pending_hcc_flushes == 0);
+    int size = m_dataCache_ptr->getNumBlocks();
+    for (int i = 0; i < size; i++) {
+        Addr addr = m_dataCache_ptr->getAddressAtIdx(i);
+        if (addr == 0) {
+            continue;
+        }
+        AbstractCacheEntry *entry = m_dataCache_ptr->lookup(addr);
+        if (entry && entry->m_Permission == AccessPermission_Read_Write) {
+            RubyRequestType request_type = RubyRequestType_FLUSH;
+            std::shared_ptr<RubyRequest> msg = std::make_shared<RubyRequest>(
+                clockEdge(), m_ruby_system->getBlockSizeBytes(), m_ruby_system,
+                addr, 0, 0, request_type, RubyAccessMode_Supervisor,
+                nullptr);
+            assert(m_mandatory_q_ptr != NULL);
+            Tick latency = cyclesToTicks(
+                m_controller->mandatoryQueueLatency(request_type));
+            m_mandatory_q_ptr->enqueue(msg, clockEdge(), latency,
+                                       m_ruby_system->getRandomization(),
+                                       m_ruby_system->getWarmupEnabled());
+            m_num_pending_hcc_flushes++;
+        }
+    }
+    if (m_num_pending_hcc_flushes == 0) {
+        schedule(hccSyncNoopEvent, nextCycle());
+    }
+}
+
 bool
 Sequencer::empty() const
 {
     return m_RequestTable.empty() &&
-           m_UnaddressedRequestTable.empty();
+           m_UnaddressedRequestTable.empty() &&
+           m_hcc_sync_pkt == nullptr;
 }
 
 RequestStatus
@@ -1003,6 +1116,51 @@ Sequencer::makeRequest(PacketPtr pkt)
     if ((m_outstanding_count >= m_max_outstanding_requests) &&
         !pkt->req->isHTMAbort()) {
         return RequestStatus_BufferFull;
+    }
+
+    // Stall all new requests while a whole-L1D HCC inv/flush is in progress
+    if (m_hcc_sync_pkt != nullptr) {
+        return RequestStatus_BufferFull;
+    }
+
+    // Whole-L1D HCC cache management (hcc.inval.all / hcc.flush.all)
+    if (pkt->req->isWholeCache()) {
+        if (m_outstanding_count > 0) {
+            return RequestStatus_BufferFull;
+        }
+        m_hcc_sync_pkt = pkt;
+        m_hcc_sync_start = curCycle();
+        if (pkt->isCleanInvalidateRequest()) {
+            // hcc.flush.all: write back dirty lines on GPU-WB (mode 3); no-op otherwise
+            m_hcc_sync_is_flush = true;
+            hccStats.flushOps++;
+            if (m_hcc_coherence_mode == 3) {
+                hccFlushL1();
+            } else {
+                schedule(hccSyncNoopEvent, nextCycle());
+            }
+        } else {
+            // hcc.inval.all: invalidate clean lines on DeNovo/GPU-WT/GPU-WB (mode >= 1); no-op on MESI
+            m_hcc_sync_is_flush = false;
+            hccStats.invOps++;
+            if (m_hcc_coherence_mode >= 1) {
+                RubyRequestType req_type = RubyRequestType_HCC_INV_ALL;
+                std::shared_ptr<RubyRequest> msg =
+                    std::make_shared<RubyRequest>(
+                        clockEdge(), m_ruby_system->getBlockSizeBytes(),
+                        m_ruby_system, 0, 0, 0, req_type,
+                        RubyAccessMode_Supervisor, nullptr);
+                assert(m_mandatory_q_ptr != NULL);
+                Tick latency = cyclesToTicks(
+                    m_controller->mandatoryQueueLatency(req_type));
+                m_mandatory_q_ptr->enqueue(msg, clockEdge(), latency,
+                                           m_ruby_system->getRandomization(),
+                                           m_ruby_system->getWarmupEnabled());
+            } else {
+                schedule(hccSyncNoopEvent, nextCycle());
+            }
+        }
+        return RequestStatus_Issued;
     }
 
     RubyRequestType primary_type = RubyRequestType_NULL;
@@ -1058,7 +1216,9 @@ Sequencer::makeRequest(PacketPtr pkt)
         primary_type = secondary_type = tlbiCmdToRubyRequestType(pkt);
         DPRINTF(RubySequencer, "Issuing TLBI\n");
     } else if (pkt->isAtomicOp() &&
-               (m_ruby_system->getProtocolInfo().getName() == "CHI")) {
+               (m_ruby_system->getProtocolInfo().getName() == "CHI" ||
+                (m_ruby_system->getProtocolInfo().getName() == "HCC_Two_Level" &&
+                 (m_hcc_coherence_mode == 2 || m_hcc_coherence_mode == 3)))) {
         if (pkt->req->isAtomicReturn()){
             DPRINTF(RubySequencer, "Issuing ATOMIC RETURN \n");
             primary_type = secondary_type =
@@ -1203,6 +1363,16 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type)
                                 (offset, pkt->getAtomicOp()));
 
             msg->setWriteMask(offset, pkt->getSize(), atomicOps);
+        } else if ((m_hcc_coherence_mode == 2 || m_hcc_coherence_mode == 3) &&
+                   (secondary_type == RubyRequestType_ST ||
+                    secondary_type == RubyRequestType_Store_Conditional) &&
+                   pkt->isWrite() && !pkt->isAtomicOp()) {
+            // Populate byte-level writeMask and write data for GPU-WT / GPU-WB
+            uint32_t offset = getOffset(pkt->getAddr());
+            std::vector<std::pair<int, AtomicOpFunctor *>> noAtomicOps;
+            msg->setWriteMask(offset, pkt->getSize(), noAtomicOps);
+            msg->m_WTData.setData(pkt->getConstPtr<uint8_t>(), offset,
+                                  pkt->getSize());
         }
 
         DPRINTFR(ProtocolTrace, "%15s %3s %10s%20s %6s>%-6s %#x %s\n",

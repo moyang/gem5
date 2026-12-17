@@ -745,7 +745,7 @@ Commit::propagateInterrupt()
 void
 Commit::commit()
 {
-    if (FullSystem) {
+    if (FullSystem || cpu->checkInterrupts(0)) {
         // Check if we have a interrupt and get read to handle it
         if (cpu->checkInterrupts(0))
             propagateInterrupt();

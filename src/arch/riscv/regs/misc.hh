@@ -187,11 +187,11 @@ enum MiscRegIndex
     MISCREG_SATP,
     MISCREG_SENVCFG,
 
-    MISCREG_RESERVED03, // MISCREG_UTVEC,
-    MISCREG_RESERVED04, // MISCREG_USCRATCH,
-    MISCREG_RESERVED05, // MISCREG_UEPC,
-    MISCREG_RESERVED06, // MISCREG_UCAUSE,
-    MISCREG_RESERVED07, // MISCREG_UTVAL,
+    MISCREG_UTVEC,
+    MISCREG_USCRATCH,
+    MISCREG_UEPC,
+    MISCREG_UCAUSE,
+    MISCREG_UTVAL,
     MISCREG_FFLAGS,
     MISCREG_FRM,
 
@@ -291,6 +291,11 @@ enum MiscRegIndex
     MISCREG_HPMCOUNTER30H,
     MISCREG_HPMCOUNTER31H,
     MISCREG_JVT,
+    MISCREG_ULI_SEND_REQ,
+    MISCREG_ULI_RECV_RESP,
+    MISCREG_ULI_RECV_REQ,
+    MISCREG_ULI_SEND_RESP,
+    MISCREG_ULI_CORE_ID,
 
     NUM_PHYS_MISCREGS,
     MISCREG_FFLAGS_EXE = NUM_PHYS_MISCREGS,
@@ -303,9 +308,24 @@ inline constexpr RegClass miscRegClass(MiscRegClass, MiscRegClassName,
 
 enum CSRIndex
 {
+    // RISC-V N-extension User-Level Interrupt CSRs
+    CSR_USTATUS = 0x000,
     CSR_FFLAGS = 0x001,
     CSR_FRM = 0x002,
     CSR_FCSR = 0x003,
+    CSR_UIE = 0x004,
+    CSR_UTVEC = 0x005,
+    CSR_USCRATCH = 0x040,
+    CSR_UEPC = 0x041,
+    CSR_UCAUSE = 0x042,
+    CSR_UTVAL = 0x043,
+    CSR_UIP = 0x044,
+    // Custom U-mode Direct Task Stealing (ULI) hardware unit CSRs
+    CSR_ULI_SEND_REQ = 0x800,
+    CSR_ULI_RECV_RESP = 0x801,
+    CSR_ULI_RECV_REQ = 0x802,
+    CSR_ULI_SEND_RESP = 0x803,
+    CSR_ULI_CORE_ID = 0x804,
     CSR_CYCLE = 0xC00,
     CSR_TIME = 0xC01,
     CSR_INSTRET = 0xC02,
@@ -799,6 +819,47 @@ const std::unordered_map<int, CSRMetadata> CSRData = {
     {CSR_SSTATUS,
         {"sstatus", MISCREG_STATUS, rvTypeFlags(RV64, RV32),
          isaExtsFlags('s')}},
+    // RISC-V N-extension User-Level Interrupt CSRs
+    {CSR_USTATUS,
+        {"ustatus", MISCREG_STATUS, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_UIE,
+        {"uie", MISCREG_IE, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_UTVEC,
+        {"utvec", MISCREG_UTVEC, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_USCRATCH,
+        {"uscratch", MISCREG_USCRATCH, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_UEPC,
+        {"uepc", MISCREG_UEPC, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_UCAUSE,
+        {"ucause", MISCREG_UCAUSE, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_UTVAL,
+        {"utval", MISCREG_UTVAL, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_UIP,
+        {"uip", MISCREG_IP, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    // Custom U-mode Direct Task Stealing (ULI) hardware unit CSRs
+    {CSR_ULI_SEND_REQ,
+        {"uli_send_req", MISCREG_ULI_SEND_REQ, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_ULI_RECV_RESP,
+        {"uli_recv_resp", MISCREG_ULI_RECV_RESP, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_ULI_RECV_REQ,
+        {"uli_recv_req", MISCREG_ULI_RECV_REQ, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_ULI_SEND_RESP,
+        {"uli_send_resp", MISCREG_ULI_SEND_RESP, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
+    {CSR_ULI_CORE_ID,
+        {"uli_core_id", MISCREG_ULI_CORE_ID, rvTypeFlags(RV64, RV32),
+         isaExtsFlags()}},
     {CSR_SIE,
         {"sie", MISCREG_IE, rvTypeFlags(RV64, RV32), isaExtsFlags('s')}},
     {CSR_STVEC,
@@ -1353,8 +1414,10 @@ BitUnion64(STATUS)
     Bitfield<7> mpie;
     Bitfield<6> ube;
     Bitfield<5> spie;
+    Bitfield<4> upie;
     Bitfield<3> mie;
     Bitfield<1> sie;
+    Bitfield<0> uie;
 EndBitUnion(STATUS)
 
 
@@ -1516,8 +1579,10 @@ const RegVal STATUS_SPP_MASK = 1ULL << 8;
 const RegVal STATUS_MPIE_MASK = 1ULL << 7;
 const RegVal STATUS_UBE_MASK = 1ULL << 6;
 const RegVal STATUS_SPIE_MASK = 1ULL << 5;
+const RegVal STATUS_UPIE_MASK = 1ULL << 4;
 const RegVal STATUS_MIE_MASK = 1ULL << 3;
 const RegVal STATUS_SIE_MASK = 1ULL << 1;
+const RegVal STATUS_UIE_MASK = 1ULL << 0;
 
 // H-extension
 const RegVal HSTATUS_VSXL_MASK = 3ULL << VSXL_OFFSET;
@@ -1639,20 +1704,21 @@ const RegVal STI_MASK = 1ULL << 5;
 const RegVal MSI_MASK = 1ULL << 3;
 const RegVal VSSI_MASK = 1ULL << 2; // H-extension
 const RegVal SSI_MASK = 1ULL << 1;
+const RegVal USI_MASK = 1ULL << 0;
 
 const RegVal MI_MASK[enums::Num_PrivilegeModeSet] = {
     [enums::M] = LOCAL_MASK |
                  MEI_MASK| MTI_MASK | MSI_MASK,
     [enums::MU] = LOCAL_MASK |
-                  MEI_MASK| MTI_MASK | MSI_MASK,
+                  MEI_MASK| MTI_MASK | MSI_MASK | USI_MASK,
     [enums::MSU] = LOCAL_MASK |
                    MEI_MASK | SEI_MASK |
                    MTI_MASK | STI_MASK |
-                   MSI_MASK | SSI_MASK,
+                   MSI_MASK | SSI_MASK | USI_MASK,
     [enums::MHSU] = LOCAL_MASK |
                     MEI_MASK | VSEI_MASK | SEI_MASK |
                     MTI_MASK | VSTI_MASK | STI_MASK |
-                    MSI_MASK | VSSI_MASK | SSI_MASK | SGEI_MASK,
+                    MSI_MASK | VSSI_MASK | SSI_MASK | SGEI_MASK | USI_MASK,
 };
 
 const RegVal SI_MASK[enums::Num_PrivilegeModeSet] = {
@@ -1757,6 +1823,9 @@ CSRMasks[enums::Num_RiscvType][enums::Num_PrivilegeModeSet] = {
             {CSR_MISA, MISA_MASKS[RV64]},
             {CSR_MIE, MI_MASK[enums::MU]},
             {CSR_MIP, MI_MASK[enums::MU]},
+            {CSR_USTATUS, STATUS_UIE_MASK | STATUS_UPIE_MASK},
+            {CSR_UIE, USI_MASK},
+            {CSR_UIP, USI_MASK},
         },
         [enums::MSU] = {
             {CSR_FFLAGS, FFLAGS_MASK},
@@ -1769,6 +1838,9 @@ CSRMasks[enums::Num_RiscvType][enums::Num_PrivilegeModeSet] = {
             {CSR_MISA, MISA_MASKS[RV64]},
             {CSR_MIE, MI_MASK[enums::MSU]},
             {CSR_MIP, MI_MASK[enums::MSU]},
+            {CSR_USTATUS, STATUS_UIE_MASK | STATUS_UPIE_MASK},
+            {CSR_UIE, USI_MASK},
+            {CSR_UIP, USI_MASK},
         },
         [enums::MHSU] = {
             {CSR_FFLAGS, FFLAGS_MASK},
@@ -1788,6 +1860,9 @@ CSRMasks[enums::Num_RiscvType][enums::Num_PrivilegeModeSet] = {
             {CSR_MISA, MISA_MASKS[RV64]},
             {CSR_MIE, MI_MASK[enums::MHSU]},
             {CSR_MIP, MI_MASK[enums::MHSU]},
+            {CSR_USTATUS, STATUS_UIE_MASK | STATUS_UPIE_MASK},
+            {CSR_UIE, USI_MASK},
+            {CSR_UIP, USI_MASK},
         },
     },
 };
@@ -1913,6 +1988,15 @@ CSRWriteMasks[enums::Num_RiscvType][enums::Num_PrivilegeModeSet] = {
                 LOCAL_MASK |
                 SSI_MASK // added for S
             },
+            {CSR_USTATUS,
+                STATUS_UIE_MASK | STATUS_UPIE_MASK
+            },
+            {CSR_UIE,
+                USI_MASK
+            },
+            {CSR_UIP,
+                USI_MASK
+            },
         },
         [enums::MHSU] = {
             {CSR_MIDELEG, MIDELEG_MASK[enums::MHSU]},
@@ -1962,6 +2046,15 @@ CSRWriteMasks[enums::Num_RiscvType][enums::Num_PrivilegeModeSet] = {
             },
             {CSR_VSIP,
                 VSSI_MASK // added for H
+            },
+            {CSR_USTATUS,
+                STATUS_UIE_MASK | STATUS_UPIE_MASK
+            },
+            {CSR_UIE,
+                USI_MASK
+            },
+            {CSR_UIP,
+                USI_MASK
             },
         },
     },

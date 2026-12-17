@@ -73,9 +73,42 @@ TimingSimpleCPU::TimingCPUPort::TickEvent::schedule(PacketPtr _pkt, Tick t)
     cpu->schedule(this, t);
 }
 
+TimingSimpleCPU::ExecBreakdownStats::ExecBreakdownStats(
+    statistics::Group *parent)
+    : statistics::Group(parent, "execBreakdown"),
+      ADD_STAT(instFetchCycles, "Cycles stalled waiting for instruction fetch"),
+      ADD_STAT(dataLoadCycles, "Cycles stalled waiting for data load"),
+      ADD_STAT(dataStoreCycles, "Cycles stalled waiting for data store"),
+      ADD_STAT(atomicCycles, "Cycles stalled waiting for atomic/LLSC"),
+      ADD_STAT(flushCycles, "Cycles stalled waiting for HCC cache flush"),
+      ADD_STAT(otherCycles, "Active compute and other cycles")
+{}
+
+TimingSimpleCPU::ExecBreakdownBucket
+TimingSimpleCPU::classifyDcachePkt(const PacketPtr pkt)
+{
+    if (!pkt) {
+        return EXEC_OTHERS;
+    }
+    if (pkt->req->isWholeCache() && pkt->isCleanInvalidateRequest()) {
+        return EXEC_FLUSH;
+    }
+    if (pkt->isAtomicOp() || pkt->isLLSC()) {
+        return EXEC_ATOMIC;
+    }
+    if (pkt->isWrite()) {
+        return EXEC_STORE;
+    }
+    if (pkt->isRead()) {
+        return EXEC_LOAD;
+    }
+    return EXEC_OTHERS;
+}
+
 TimingSimpleCPU::TimingSimpleCPU(const BaseTimingSimpleCPUParams &p)
     : BaseSimpleCPU(p), fetchTranslation(this), icachePort(this),
       dcachePort(this), ifetch_pkt(NULL), dcache_pkt(NULL), previousCycle(0),
+      execBreakdownStats(this),
       fetchEvent([this]{ fetch(); }, name())
 {
     _status = Idle;
@@ -277,6 +310,8 @@ TimingSimpleCPU::handleReadPacket(PacketPtr pkt)
     if (pkt->isRead() && pkt->req->isLLSC()) {
         thread->getIsaPtr()->handleLockedRead(pkt->req);
     }
+    updateCycleCounts();
+    currentExecBucket = classifyDcachePkt(pkt);
     if (req->isLocalAccess()) {
         Cycles delay = req->localAccessor(thread->getTC(), pkt);
         new IprEvent(pkt, this, clockEdge(delay));
@@ -507,6 +542,8 @@ TimingSimpleCPU::handleWritePacket()
     SimpleExecContext &t_info = *threadInfo[curThread];
     SimpleThread* thread = t_info.thread;
 
+    updateCycleCounts();
+    currentExecBucket = classifyDcachePkt(dcache_pkt);
     const RequestPtr &req = dcache_pkt->req;
     if (req->isLocalAccess()) {
         Cycles delay = req->localAccessor(thread->getTC(), dcache_pkt);
@@ -748,6 +785,9 @@ TimingSimpleCPU::sendFetch(const Fault &fault, const RequestPtr &req,
 
     updateCycleCounts();
     updateCycleCounters(BaseCPU::CPU_STATE_ON);
+    if (fault == NoFault) {
+        currentExecBucket = EXEC_IFETCH;
+    }
 }
 
 
@@ -835,6 +875,7 @@ TimingSimpleCPU::completeIfetch(PacketPtr pkt)
 
     updateCycleCounts();
     updateCycleCounters(BaseCPU::CPU_STATE_ON);
+    currentExecBucket = EXEC_OTHERS;
 
     if (pkt)
         pkt->req->setAccessLatency();
@@ -963,6 +1004,7 @@ TimingSimpleCPU::completeDataAccess(PacketPtr pkt)
 
     updateCycleCounts();
     updateCycleCounters(BaseCPU::CPU_STATE_ON);
+    currentExecBucket = EXEC_OTHERS;
 
     if (pkt->senderState) {
         // hardware transactional memory
@@ -1085,6 +1127,26 @@ TimingSimpleCPU::updateCycleCounts()
     const Cycles delta(curCycle() - previousCycle);
 
     baseStats.numCycles += delta;
+    switch (currentExecBucket) {
+      case EXEC_IFETCH:
+        execBreakdownStats.instFetchCycles += delta;
+        break;
+      case EXEC_LOAD:
+        execBreakdownStats.dataLoadCycles += delta;
+        break;
+      case EXEC_STORE:
+        execBreakdownStats.dataStoreCycles += delta;
+        break;
+      case EXEC_ATOMIC:
+        execBreakdownStats.atomicCycles += delta;
+        break;
+      case EXEC_FLUSH:
+        execBreakdownStats.flushCycles += delta;
+        break;
+      default:
+        execBreakdownStats.otherCycles += delta;
+        break;
+    }
 
     previousCycle = curCycle();
 }

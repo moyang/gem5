@@ -99,7 +99,9 @@ RiscvProcess64::initState()
 {
     Process::initState();
 
-    argsInit<uint64_t>(PageBytes);
+    if (!useForClone) {
+        argsInit<uint64_t>(PageBytes);
+    }
     for (ContextID ctx: contextIds) {
         auto *tc = system->threads[ctx];
         tc->setMiscRegNoEffect(MISCREG_PRV, PRV_U);
@@ -119,7 +121,9 @@ RiscvProcess32::initState()
 {
     Process::initState();
 
-    argsInit<uint32_t>(PageBytes);
+    if (!useForClone) {
+        argsInit<uint32_t>(PageBytes);
+    }
     for (ContextID ctx: contextIds) {
         auto *tc = system->threads[ctx];
         tc->setMiscRegNoEffect(MISCREG_PRV, PRV_U);

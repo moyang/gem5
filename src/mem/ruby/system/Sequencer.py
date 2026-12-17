@@ -109,6 +109,9 @@ class RubySequencer(RubyPort):
     # id used by protocols that support multiple sequencers per controller
     # 99 is the dummy default value
     coreid = Param.Int(99, "CorePair core id")
+    hcc_coherence_mode = Param.Int(
+        0, "HCC L1 coherence mode: 0=MESI, 1=DeNovo, 2=GPU-WT, 3=GPU-WB"
+    )
 
     def connectCpuPorts(self, cpu):
         """

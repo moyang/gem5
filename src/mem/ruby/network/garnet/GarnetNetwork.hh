@@ -106,7 +106,11 @@ class GarnetNetwork : public Network
                           PortDirection src_outport_dirn,
                           PortDirection dest_inport_dirn);
 
-    bool functionalRead(Packet *pkt, WriteMask &mask);
+    bool functionalRead(Packet *pkt) override {
+        WriteMask mask;
+        return functionalRead(pkt, mask);
+    }
+    bool functionalRead(Packet *pkt, WriteMask &mask) override;
     //! Function for performing a functional write. The return value
     //! indicates the number of messages that were written.
     uint32_t functionalWrite(Packet *pkt);

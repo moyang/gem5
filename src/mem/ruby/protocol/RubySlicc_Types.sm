@@ -160,12 +160,15 @@ structure (Sequencer, external = "yes") {
 
   // ll/sc support
   void writeCallbackScFail(Addr, DataBlock);
+  void writeCallbackScRemote(Addr, DataBlock, bool, bool, MachineType);
   bool llscCheckMonitor(Addr);
   void llscClearLocalMonitor();
 
   void evictionCallback(Addr);
 
   void invL1Callback();
+  void hccInvAllCallback(int);
+  void hccFlushLineCallback();
 
   void recordRequestType(SequencerRequestType);
   bool checkResourceAvailable(CacheResourceType, Addr);
@@ -244,6 +247,7 @@ structure (CacheMemory, external = "yes") {
   int getCacheSize();
   int getNumBlocks();
   Addr getAddressAtIdx(int);
+  int invalidateCleanEntries();
 
   void profileDemandHit();
   void profileDemandMiss();

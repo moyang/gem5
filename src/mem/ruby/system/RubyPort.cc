@@ -650,9 +650,11 @@ RubyPort::MemResponsePort::hitCallback(PacketPtr pkt)
         }
     }
 
-    // Flush, acquire, release requests don't access physical memory
+    // Flush, acquire, release, and whole-cache HCC requests don't access physical memory
     if (pkt->isFlush() || pkt->cmd == MemCmd::MemSyncReq
-        || pkt->cmd == MemCmd::WriteCompleteResp || pkt->req->hasNoAddr()) {
+        || pkt->cmd == MemCmd::WriteCompleteResp || pkt->req->hasNoAddr()
+        || pkt->req->isWholeCache()
+        || pkt->isInvalidate() || pkt->isCleanInvalidateRequest()) {
         accessPhysMem = false;
     }
 

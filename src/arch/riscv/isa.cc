@@ -31,6 +31,7 @@
  */
 
 #include "arch/riscv/isa.hh"
+#include "dev/riscv/uli_network.hh"
 
 #include <algorithm>
 #include <ctime>
@@ -191,11 +192,11 @@ const std::array<const char *, NUM_MISCREGS> MiscRegNames = {{
     [MISCREG_SATP]          = "SATP",
     [MISCREG_SENVCFG]       = "SENVCFG",
 
-    [MISCREG_RESERVED03]    = "",
-    [MISCREG_RESERVED04]    = "",
-    [MISCREG_RESERVED05]    = "",
-    [MISCREG_RESERVED06]    = "",
-    [MISCREG_RESERVED07]    = "",
+    [MISCREG_UTVEC]         = "UTVEC",
+    [MISCREG_USCRATCH]      = "USCRATCH",
+    [MISCREG_UEPC]          = "UEPC",
+    [MISCREG_UCAUSE]        = "UCAUSE",
+    [MISCREG_UTVAL]         = "UTVAL",
     [MISCREG_FFLAGS]        = "FFLAGS",
     [MISCREG_FRM]           = "FRM",
 
@@ -284,6 +285,11 @@ const std::array<const char *, NUM_MISCREGS> MiscRegNames = {{
     [MISCREG_HPMCOUNTER31H]  = "HPMCOUNTER31H",
 
     [MISCREG_JVT] = "JVT",
+    [MISCREG_ULI_SEND_REQ]  = "ULI_SEND_REQ",
+    [MISCREG_ULI_RECV_RESP] = "ULI_RECV_RESP",
+    [MISCREG_ULI_RECV_REQ]  = "ULI_RECV_REQ",
+    [MISCREG_ULI_SEND_RESP] = "ULI_SEND_RESP",
+    [MISCREG_ULI_CORE_ID]   = "ULI_CORE_ID",
 
     [MISCREG_FFLAGS_EXE]    = "FFLAGS_EXE",
 }};
@@ -547,6 +553,21 @@ ISA::readMiscReg(RegIndex idx)
     switch (idx) {
       case MISCREG_HARTID:
         return tc->contextId();
+      case MISCREG_ULI_CORE_ID:
+        return tc->cpuId();
+      case MISCREG_ULI_RECV_RESP:
+        if (auto *uli = UliNetwork::instance()) {
+            return uli->recvResp(tc->cpuId());
+        }
+        return 0;
+      case MISCREG_ULI_RECV_REQ:
+        if (auto *uli = UliNetwork::instance()) {
+            return uli->recvReq(tc->cpuId());
+        }
+        return 0;
+      case MISCREG_ULI_SEND_REQ:
+      case MISCREG_ULI_SEND_RESP:
+        return 0;
       case MISCREG_CYCLE: {
           // mcycle/minstret offsets are stored in miscRegFile. The
           // simulator-owned curCycle()/totalInsts() values remain the
@@ -762,6 +783,20 @@ void
 ISA::setMiscReg(RegIndex idx, RegVal val)
 {
     switch (idx) {
+        case MISCREG_ULI_SEND_REQ:
+            if (auto *uli = UliNetwork::instance()) {
+                uli->sendReq(tc->cpuId(), val);
+            }
+            return;
+        case MISCREG_ULI_SEND_RESP:
+            if (auto *uli = UliNetwork::instance()) {
+                uli->sendResp(tc->cpuId(), val);
+            }
+            return;
+        case MISCREG_ULI_RECV_RESP:
+        case MISCREG_ULI_RECV_REQ:
+        case MISCREG_ULI_CORE_ID:
+            return;
         case MISCREG_CYCLE: {
             const RegVal cur_cycle =
                 static_cast<RegVal>(tc->getCpuPtr()->curCycle());
@@ -1040,6 +1075,10 @@ ISA::setMiscReg(RegIndex idx, RegVal val)
                     val &= ~STATUS_VS_MASK;
                 }
                 setMiscRegNoEffect(idx, val);
+                STATUS new_st = val;
+                if (!new_st.uie && UliNetwork::instance()) {
+                    UliNetwork::instance()->notifyUieDisabled(tc->cpuId());
+                }
             }
             break;
           case MISCREG_VSSTATUS:

@@ -30,6 +30,7 @@
  */
 
 #include "arch/riscv/faults.hh"
+#include "dev/riscv/uli_network.hh"
 
 #include "arch/riscv/insts/static_inst.hh"
 #include "arch/riscv/isa.hh"
@@ -64,6 +65,24 @@ RiscvFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
 
     DPRINTFS(Faults, tc->getCpuPtr(), "Fault (%s, %u) at PC: %s\n",
              name(), exception(), pc_state);
+
+    if (!FullSystem && isInterrupt() && exception() == INT_SOFTWARE_USER) {
+        if (auto *uli = UliNetwork::instance()) {
+            uli->notifyInterruptTaken(tc->cpuId());
+        }
+        STATUS status = tc->readMiscReg(MISCREG_STATUS);
+        status.upie = status.uie;
+        status.uie = 0;
+        tc->setMiscRegNoEffect(MISCREG_STATUS, status);
+        tc->setMiscReg(MISCREG_UEPC, pc_state.instAddr());
+        tc->setMiscReg(MISCREG_UCAUSE,
+                       (1ULL << 63) | static_cast<RegVal>(INT_SOFTWARE_USER));
+        tc->setMiscReg(MISCREG_UTVAL, 0);
+        Addr utvec = tc->readMiscReg(MISCREG_UTVEC) & ~3ULL;
+        pc_state.set(utvec);
+        tc->pcState(pc_state);
+        return;
+    }
 
     if (FullSystem) {
         PrivilegeMode pp = (PrivilegeMode)tc->readMiscReg(MISCREG_PRV);

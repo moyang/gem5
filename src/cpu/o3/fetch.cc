@@ -837,14 +837,12 @@ Fetch::tick()
 
     DPRINTF(Fetch, "Running stage.\n");
 
-    if (FullSystem) {
-        if (fromCommit->commitInfo[0].interruptPending) {
-            interruptPending = true;
-        }
+    if (fromCommit->commitInfo[0].interruptPending) {
+        interruptPending = true;
+    }
 
-        if (fromCommit->commitInfo[0].clearInterrupt) {
-            interruptPending = false;
-        }
+    if (fromCommit->commitInfo[0].clearInterrupt) {
+        interruptPending = false;
     }
 
     for (threadFetched = 0; threadFetched < numFetchingThreads;

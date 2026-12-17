@@ -170,16 +170,16 @@ Process::clone(ThreadContext *otc, ThreadContext *ntc,
                Process *np, RegVal flags)
 {
 #ifndef CLONE_VM
-#define CLONE_VM 0
+#define CLONE_VM 0x00000100
 #endif
 #ifndef CLONE_FILES
-#define CLONE_FILES 0
+#define CLONE_FILES 0x00000400
 #endif
 #ifndef CLONE_THREAD
-#define CLONE_THREAD 0
+#define CLONE_THREAD 0x00010000
 #endif
 #ifndef CLONE_VFORK
-#define CLONE_VFORK 0
+#define CLONE_VFORK 0x00004000
 #endif
     if (CLONE_VM & flags) {
         /**
@@ -303,9 +303,12 @@ Process::initState()
     initVirtMem.reset(new SETranslatingPortProxy(
                 tc, SETranslatingPortProxy::Always));
 
-    // load object file into target memory
-    image.write(*initVirtMem);
-    interpImage.write(*initVirtMem);
+    // load object file into target memory (skip for CLONE_THREAD children that
+    // immediately inherit the parent's page table in Process::clone)
+    if (!useForClone) {
+        image.write(*initVirtMem);
+        interpImage.write(*initVirtMem);
+    }
 }
 
 DrainState

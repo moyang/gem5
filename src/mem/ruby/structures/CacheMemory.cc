@@ -210,6 +210,24 @@ CacheMemory::getAddressAtIdx(int idx) const
     return entry->m_Address;
 }
 
+int
+CacheMemory::invalidateCleanEntries()
+{
+    int count = 0;
+    for (int set = 0; set < m_cache_num_sets; ++set) {
+        for (int way = 0; way < m_cache_assoc; ++way) {
+            AbstractCacheEntry *entry = m_cache[set][way];
+            if (entry != nullptr &&
+                entry->m_Permission == AccessPermission_Maybe_Stale) {
+                Addr addr = entry->m_Address;
+                deallocate(addr);
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
 bool
 CacheMemory::tryCacheAccess(Addr address, RubyRequestType type,
                             DataBlock*& data_ptr)

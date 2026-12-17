@@ -34,6 +34,9 @@ config RUBY_PROTOCOL_MOESI_AMD_Base
 config RUBY_PROTOCOL_MESI_Two_Level
     bool "MESI two level"
     default n
+config RUBY_PROTOCOL_HCC_Two_Level
+    bool "HCC two level (MESI + DeNovo/GPU-WT/GPU-WB)"
+    default n
 config RUBY_PROTOCOL_MESI_Three_Level
     bool "MESI three level"
     default n

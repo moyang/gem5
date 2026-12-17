@@ -1,0 +1,1877 @@
+/*
+ * Heterogeneous Cache Coherence (HCC) Two-Level L1 Cache Controller
+ *
+ * Supports four per-core L1 coherence protocols selected via `coherence_mode`:
+ *   0 = MESI   (Hardware-based coherence; big cores / big.TINY/MESI)
+ *   1 = DeNovo (DeNovoSync: reader-initiated inv, owner write-back, local AMO)
+ *   2 = GPU-WT (Reader-initiated inv, no-owner write-through, no-write-allocate, L2 AMO)
+ *   3 = GPU-WB (Reader-initiated inv, no-owner word-granular write-back, L2 AMO)
+ *
+ * Whole-L1D software coherence primitives:
+ *   HCC_Inv_All   : invalidates all clean (C) lines in L1D (no-op on MESI)
+ *   HCC_Flush_Line: writes back a dirty (G_M) line in L1D (GPU-WB only; no-op otherwise)
+ */
+
+machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
+ : Sequencer * sequencer;
+   CacheMemory * L1Icache;
+   CacheMemory * L1Dcache;
+   RubyPrefetcher * prefetcher;
+   int l2_select_num_bits;
+   int coherence_mode := 0;
+   Cycles l1_request_latency := 1;
+   Cycles l1_response_latency := 1;
+   Cycles to_l2_latency := 1;
+   Cycles llsc_lock_timeout_latency := 16;
+   bool use_llsc_lock := "True";
+   bool send_evictions;
+   bool enable_prefetch := "False";
+
+   // Message Queues
+   MessageBuffer * requestFromL1Cache, network="To", virtual_network="0",
+        vnet_type="request";
+   MessageBuffer * responseFromL1Cache, network="To", virtual_network="1",
+        vnet_type="response";
+   MessageBuffer * unblockFromL1Cache, network="To", virtual_network="2",
+        vnet_type="unblock";
+
+   MessageBuffer * requestToL1Cache, network="From", virtual_network="2",
+        vnet_type="request";
+   MessageBuffer * responseToL1Cache, network="From", virtual_network="1",
+        vnet_type="response";
+
+   MessageBuffer * optionalQueue;
+   MessageBuffer * mandatoryQueue;
+{
+  // STATES
+  state_declaration(State, desc="Cache states", default="L1Cache_State_I") {
+    // Common base states
+    NP, AccessPermission:Invalid, desc="Not present in either cache";
+    I,  AccessPermission:Invalid, desc="Invalid";
+
+    // ---- Mode 0: MESI states ----
+    S, AccessPermission:Read_Only,  desc="MESI Shared";
+    E, AccessPermission:Read_Only,  desc="MESI Exclusive";
+    M, AccessPermission:Read_Write, desc="MESI Modified", format="!b";
+
+    IS,          AccessPermission:Busy,      desc="MESI issued GETS";
+    IM,          AccessPermission:Busy,      desc="MESI issued GETX";
+    SM,          AccessPermission:Read_Only, desc="MESI issued UPGRADE/GETX from S";
+    IS_I,        AccessPermission:Busy,      desc="MESI issued GETS, saw Inv before data";
+    M_I,         AccessPermission:Busy,      desc="MESI replacing dirty/exclusive, waiting WB_ACK";
+    SINK_WB_ACK, AccessPermission:Busy,      desc="MESI sinking WB_ACK after race";
+    LLSC_E,      AccessPermission:Read_Only, desc="MESI Exclusive LL/SC locked";
+    LLSC_M,      AccessPermission:Read_Write,desc="MESI Modified LL/SC locked";
+
+    // ---- Shared Software-Coherent Clean state (Modes 1, 2, 3) ----
+    // Maybe_Stale ensures functionalRead never reads stale SW-coherent lines
+    // and identifies clean lines for whole-L1D invalidateCleanEntries().
+    C, AccessPermission:Maybe_Stale, desc="Software-coherent Clean (DeNovo/GPU-WT/GPU-WB)";
+
+    // ---- Mode 1: DeNovoSync states ----
+    DNV_M,           AccessPermission:Read_Write, desc="DeNovo Owned/Modified";
+    DNV_LLSC_M,      AccessPermission:Read_Write, desc="DeNovo Owned/Modified LL/SC locked";
+    DNV_IS,          AccessPermission:Busy,       desc="DeNovo issued DNV_GETS";
+    DNV_IM,          AccessPermission:Busy,       desc="DeNovo issued DNV_GETX";
+    DNV_SM,          AccessPermission:Busy,       desc="DeNovo received data, waiting MESI inv acks";
+    DNV_MI,          AccessPermission:Busy,       desc="DeNovo replacing DNV_M, waiting WB_ACK";
+    DNV_SINK_WB_ACK, AccessPermission:Busy,       desc="DeNovo sinking WB_ACK after race";
+
+    // ---- Modes 2 & 3: GPU-WT / GPU-WB states ----
+    G_M,      AccessPermission:Read_Write, desc="GPU-WB Modified (dirty bytes in writeMask)";
+    G_IS,     AccessPermission:Busy,       desc="GPU-WT/WB/Ifetch issued HCC_READ";
+    G_IM,     AccessPermission:Busy,       desc="GPU-WB store miss issued HCC_READ";
+    G_WT_HIT, AccessPermission:Busy,       desc="GPU-WT store hit waiting WB_ACK";
+    G_WT_MISS,AccessPermission:Busy,       desc="GPU-WT store miss (no-write-alloc) waiting WB_ACK";
+    G_MI,     AccessPermission:Busy,       desc="GPU-WB dirty replacement waiting WB_ACK";
+    G_MFLUSH, AccessPermission:Busy,       desc="GPU-WB whole-cache flush line waiting WB_ACK";
+    G_AMO,    AccessPermission:Busy,       desc="GPU-WT/WB remote AMO waiting HCC_AMO_ACK";
+    G_LL,     AccessPermission:Busy,       desc="GPU-WT/WB remote LL waiting HCC_LL_DATA";
+    G_SC,     AccessPermission:Busy,       desc="GPU-WT/WB remote SC waiting HCC_SC_SUCCESS/FAIL";
+  }
+
+  // EVENTS
+  enumeration(Event, desc="Cache events") {
+    // Mode 0: MESI CPU events
+    Load,            desc="MESI Load";
+    Ifetch,          desc="MESI Ifetch";
+    Store,           desc="MESI Store / Local AMO / SC";
+    Load_Linked,     desc="MESI Load-Linked";
+
+    // Mode 1: DeNovo CPU events
+    Dnv_Load,        desc="DeNovo Load";
+    Dnv_Store,       desc="DeNovo Store / Local AMO / SC";
+    Dnv_Load_Linked, desc="DeNovo Load-Linked";
+
+    // Modes 1, 2, 3: Software-coherent Ifetch
+    Hcc_Ifetch,      desc="Software-coherent Instruction Fetch";
+
+    // Modes 2 & 3: GPU-WT / GPU-WB CPU events
+    G_Load,          desc="GPU-WT/WB Load";
+    Gwt_Store,       desc="GPU-WT Write-Through Store";
+    Gwb_Store,       desc="GPU-WB Write-Back Store";
+    G_Atomic,        desc="GPU-WT/WB Remote AMO";
+    G_LL,            desc="GPU-WT/WB Remote Load-Linked";
+    G_SC,            desc="GPU-WT/WB Remote Store-Conditional";
+
+    // Whole-L1D HCC software coherence events
+    HCC_Inv_All,     desc="Whole-L1D invalidate clean lines";
+    HCC_Flush_Line,  desc="Flush a single dirty line (part of hcc.flush.all)";
+
+    // Internal / replacement
+    L1_Replacement,  desc="L1 Replacement", format="!r";
+
+    // Forwarded requests from L2
+    Inv,             desc="Invalidate / Recall from L2";
+    Fwd_GETX,        desc="Forwarded GETX from L2";
+    Fwd_GETS,        desc="Forwarded GETS from L2";
+    Fwd_GET_INSTR,   desc="Forwarded GET_INSTR from L2";
+
+    // Responses from L2 / L1
+    Data,               desc="MESI/DeNovo Data (more acks pending)";
+    Data_Exclusive,     desc="MESI/DeNovo Exclusive Data";
+    DataS_fromL1,       desc="MESI Shared Data from peer L1";
+    Data_all_Acks,      desc="MESI/DeNovo Data with all acks";
+    LLSC_Data_all_Acks, desc="MESI/DeNovo LL Data with all acks";
+    Ack,                desc="Invalidate Ack";
+    Ack_all,            desc="Last Invalidate Ack";
+    LLSC_Ack_all,       desc="Last Invalidate Ack for LL";
+    WB_Ack,             desc="Writeback / Write-through Ack";
+
+    // HCC responses from L2
+    HCC_Data,           desc="Clean data response for HCC read/ifetch";
+    HCC_AMO_Ack,        desc="Remote AMO response from L2";
+    HCC_LL_Data,        desc="Remote LL data response from L2";
+    HCC_SC_Success,     desc="Remote SC succeeded at L2";
+    HCC_SC_Fail,        desc="Remote SC failed at L2";
+
+    // LL/SC timer
+    LLSC_Timeout,       desc="LL/SC lock timeout";
+  }
+
+  // TYPES
+  structure(Entry, desc="...", interface="AbstractCacheEntry") {
+    State CacheState,              desc="cache state";
+    DataBlock DataBlk,             desc="data for the block";
+    WriteMask writeMask,           desc="dirty byte mask (GPU-WB)";
+    bool Dirty, default="false",   desc="data is dirty";
+  }
+
+  structure(TBE, desc="...") {
+    Addr addr,                     desc="Physical address for this TBE";
+    State TBEState,                desc="Transient state";
+    DataBlock DataBlk,             desc="Buffer for the data block";
+    WriteMask writeMask,           desc="Pending writeMask for GPU-WB/WT";
+    bool Dirty, default="false",   desc="data is dirty";
+    int pendingAcks, default="0",  desc="number of pending acks";
+    bool isLoadLinked, default="false", desc="Set if caused by Load-Linked";
+  }
+
+  structure(TBETable, external="yes") {
+    TBE lookup(Addr);
+    void allocate(Addr);
+    void deallocate(Addr);
+    bool isPresent(Addr);
+  }
+
+  TBETable TBEs, template="<L1Cache_TBE>", constructor="m_number_of_TBEs";
+  TimerTable llscLockTimerTable;
+
+  int l2_select_low_bit, default="m_ruby_system->getBlockSizeBits()";
+
+  Tick clockEdge();
+  Tick cyclesToTicks(Cycles c);
+  Cycles ticksToCycles(Tick t);
+  void set_cache_entry(AbstractCacheEntry a);
+  void unset_cache_entry();
+  void set_tbe(TBE a);
+  void unset_tbe();
+  void wakeUpBuffers(Addr a);
+  void profileMsgDelay(int virtualNetworkType, Cycles c);
+
+  Entry getCacheEntry(Addr addr), return_by_pointer="yes" {
+    Entry L1Dcache_entry := static_cast(Entry, "pointer", L1Dcache[addr]);
+    if (is_valid(L1Dcache_entry)) {
+      return L1Dcache_entry;
+    }
+    Entry L1Icache_entry := static_cast(Entry, "pointer", L1Icache[addr]);
+    return L1Icache_entry;
+  }
+
+  Entry getL1DCacheEntry(Addr addr), return_by_pointer="yes" {
+    return static_cast(Entry, "pointer", L1Dcache[addr]);
+  }
+
+  Entry getL1ICacheEntry(Addr addr), return_by_pointer="yes" {
+    return static_cast(Entry, "pointer", L1Icache[addr]);
+  }
+
+  State getState(TBE tbe, Entry cache_entry, Addr addr) {
+    assert((L1Dcache.isTagPresent(addr) && L1Icache.isTagPresent(addr)) == false);
+    if (is_valid(tbe)) {
+      return tbe.TBEState;
+    } else if (is_valid(cache_entry)) {
+      return cache_entry.CacheState;
+    }
+    return State:NP;
+  }
+
+  void setState(TBE tbe, Entry cache_entry, Addr addr, State state) {
+    assert((L1Dcache.isTagPresent(addr) && L1Icache.isTagPresent(addr)) == false);
+    if (is_valid(tbe)) {
+      tbe.TBEState := state;
+    }
+    if (is_valid(cache_entry)) {
+      cache_entry.CacheState := state;
+    }
+  }
+
+  AccessPermission getAccessPermission(Addr addr) {
+    TBE tbe := TBEs[addr];
+    if (is_valid(tbe)) {
+      return L1Cache_State_to_permission(tbe.TBEState);
+    }
+    Entry cache_entry := getCacheEntry(addr);
+    if (is_valid(cache_entry)) {
+      return L1Cache_State_to_permission(cache_entry.CacheState);
+    }
+    return AccessPermission:NotPresent;
+  }
+
+  void functionalRead(Addr addr, Packet *pkt) {
+    TBE tbe := TBEs[addr];
+    if (is_valid(tbe)) {
+      testAndRead(addr, tbe.DataBlk, pkt);
+    } else {
+      testAndRead(addr, getCacheEntry(addr).DataBlk, pkt);
+    }
+  }
+
+  int functionalWrite(Addr addr, Packet *pkt) {
+    int num_functional_writes := 0;
+    TBE tbe := TBEs[addr];
+    if (is_valid(tbe)) {
+      num_functional_writes := num_functional_writes +
+        testAndWrite(addr, tbe.DataBlk, pkt);
+      return num_functional_writes;
+    }
+    num_functional_writes := num_functional_writes +
+      testAndWrite(addr, getCacheEntry(addr).DataBlk, pkt);
+    return num_functional_writes;
+  }
+
+  void setAccessPermission(Entry cache_entry, Addr addr, State state) {
+    if (is_valid(cache_entry)) {
+      cache_entry.changePermission(L1Cache_State_to_permission(state));
+    }
+  }
+
+  Event mandatory_request_type_to_event(RubyRequestType type) {
+    if (type == RubyRequestType:HCC_INV_ALL) {
+      return Event:HCC_Inv_All;
+    } else if (type == RubyRequestType:FLUSH) {
+      return Event:HCC_Flush_Line;
+    } else if (type == RubyRequestType:IFETCH) {
+      if (coherence_mode == 0) {
+        return Event:Ifetch;
+      } else {
+        return Event:Hcc_Ifetch;
+      }
+    }
+
+    // Data accesses dispatched by coherence_mode
+    if (coherence_mode == 0) {
+      // MESI
+      if (type == RubyRequestType:LD) {
+        return Event:Load;
+      } else if (type == RubyRequestType:Load_Linked) {
+        if (use_llsc_lock) {
+          return Event:Load_Linked;
+        } else {
+          return Event:Load;
+        }
+      } else if (type == RubyRequestType:ST ||
+                 type == RubyRequestType:Store_Conditional ||
+                 type == RubyRequestType:ATOMIC) {
+        return Event:Store;
+      } else {
+        error("Invalid MESI RubyRequestType");
+      }
+    } else if (coherence_mode == 1) {
+      // DeNovoSync
+      if (type == RubyRequestType:LD) {
+        return Event:Dnv_Load;
+      } else if (type == RubyRequestType:Load_Linked) {
+        if (use_llsc_lock) {
+          return Event:Dnv_Load_Linked;
+        } else {
+          return Event:Dnv_Load;
+        }
+      } else if (type == RubyRequestType:ST ||
+                 type == RubyRequestType:Store_Conditional ||
+                 type == RubyRequestType:ATOMIC) {
+        return Event:Dnv_Store;
+      } else {
+        error("Invalid DeNovo RubyRequestType");
+      }
+    } else if (coherence_mode == 2) {
+      // GPU-WT
+      if (type == RubyRequestType:LD) {
+        return Event:G_Load;
+      } else if (type == RubyRequestType:ST) {
+        return Event:Gwt_Store;
+      } else if (type == RubyRequestType:ATOMIC_RETURN ||
+                 type == RubyRequestType:ATOMIC_NO_RETURN) {
+        return Event:G_Atomic;
+      } else if (type == RubyRequestType:Load_Linked) {
+        return Event:G_LL;
+      } else if (type == RubyRequestType:Store_Conditional) {
+        return Event:G_SC;
+      } else {
+        error("Invalid GPU-WT RubyRequestType");
+      }
+    } else {
+      // GPU-WB (mode == 3)
+      if (type == RubyRequestType:LD) {
+        return Event:G_Load;
+      } else if (type == RubyRequestType:ST) {
+        return Event:Gwb_Store;
+      } else if (type == RubyRequestType:ATOMIC_RETURN ||
+                 type == RubyRequestType:ATOMIC_NO_RETURN) {
+        return Event:G_Atomic;
+      } else if (type == RubyRequestType:Load_Linked) {
+        return Event:G_LL;
+      } else if (type == RubyRequestType:Store_Conditional) {
+        return Event:G_SC;
+      } else {
+        error("Invalid GPU-WB RubyRequestType");
+      }
+    }
+  }
+
+  int getPendingAcks(TBE tbe) {
+    return tbe.pendingAcks;
+  }
+
+  bool isLoadLinked(TBE tbe) {
+    return tbe.isLoadLinked;
+  }
+
+  out_port(requestL1Network_out, RequestMsg, requestFromL1Cache);
+  out_port(responseL1Network_out, ResponseMsg, responseFromL1Cache);
+  out_port(unblockNetwork_out, ResponseMsg, unblockFromL1Cache);
+
+  // LL/SC Lock Timer
+  in_port(llscLockTimerTable_in, Addr, llscLockTimerTable, rank = 3) {
+    if (llscLockTimerTable_in.isReady(clockEdge())) {
+      Addr readyAddress := llscLockTimerTable.nextAddress();
+      trigger(Event:LLSC_Timeout, readyAddress, getCacheEntry(readyAddress),
+              TBEs.lookup(readyAddress));
+    }
+  }
+
+  // Response L1 Network
+  in_port(responseL1Network_in, ResponseMsg, responseToL1Cache, rank = 2) {
+    if (responseL1Network_in.isReady(clockEdge())) {
+      peek(responseL1Network_in, ResponseMsg, block_on="addr") {
+        assert(in_msg.Destination.isElement(machineID));
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if (in_msg.Type == CoherenceResponseType:HCC_DATA) {
+          trigger(Event:HCC_Data, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:HCC_AMO_ACK) {
+          trigger(Event:HCC_AMO_Ack, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:HCC_LL_DATA) {
+          trigger(Event:HCC_LL_Data, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:HCC_SC_SUCCESS) {
+          trigger(Event:HCC_SC_Success, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:HCC_SC_FAIL) {
+          trigger(Event:HCC_SC_Fail, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA_EXCLUSIVE) {
+          trigger(Event:Data_Exclusive, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA) {
+          if ((getState(tbe, cache_entry, in_msg.addr) == State:IS ||
+               getState(tbe, cache_entry, in_msg.addr) == State:IS_I) &&
+              machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+            trigger(Event:DataS_fromL1, in_msg.addr, cache_entry, tbe);
+          } else if ((getPendingAcks(tbe) - in_msg.AckCount) == 0) {
+            if (isLoadLinked(tbe)) {
+              trigger(Event:LLSC_Data_all_Acks, in_msg.addr, cache_entry, tbe);
+            } else {
+              trigger(Event:Data_all_Acks, in_msg.addr, cache_entry, tbe);
+            }
+          } else {
+            trigger(Event:Data, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:ACK) {
+          if ((getPendingAcks(tbe) - in_msg.AckCount) == 0) {
+            if (isLoadLinked(tbe)) {
+              trigger(Event:LLSC_Ack_all, in_msg.addr, cache_entry, tbe);
+            } else {
+              trigger(Event:Ack_all, in_msg.addr, cache_entry, tbe);
+            }
+          } else {
+            trigger(Event:Ack, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
+          trigger(Event:WB_Ack, in_msg.addr, cache_entry, tbe);
+        } else {
+          error("Invalid L1 response type");
+        }
+      }
+    }
+  }
+
+  // Forwarded requests from L2
+  in_port(requestL1Network_in, RequestMsg, requestToL1Cache, rank = 1) {
+    if (requestL1Network_in.isReady(clockEdge())) {
+      peek(requestL1Network_in, RequestMsg, block_on="addr") {
+        assert(in_msg.Destination.isElement(machineID));
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if (in_msg.Type == CoherenceRequestType:INV) {
+          trigger(Event:Inv, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GETX ||
+                   in_msg.Type == CoherenceRequestType:UPGRADE ||
+                   in_msg.Type == CoherenceRequestType:DNV_GETX) {
+          trigger(Event:Fwd_GETX, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GETS ||
+                   in_msg.Type == CoherenceRequestType:DNV_GETS) {
+          trigger(Event:Fwd_GETS, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GET_INSTR) {
+          trigger(Event:Fwd_GET_INSTR, in_msg.addr, cache_entry, tbe);
+        } else {
+          error("Invalid forwarded request type");
+        }
+      }
+    }
+  }
+
+  // Mandatory Queue from CPU Sequencer
+  in_port(mandatoryQueue_in, RubyRequest, mandatoryQueue, desc="...", rank = 0) {
+    if (mandatoryQueue_in.isReady(clockEdge())) {
+      peek(mandatoryQueue_in, RubyRequest, block_on="LineAddress") {
+
+        if (in_msg.Type == RubyRequestType:HCC_INV_ALL) {
+          trigger(Event:HCC_Inv_All, in_msg.LineAddress,
+                  getL1DCacheEntry(in_msg.LineAddress), TBEs[in_msg.LineAddress]);
+        } else if (in_msg.Type == RubyRequestType:FLUSH) {
+          Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
+          trigger(Event:HCC_Flush_Line, in_msg.LineAddress,
+                  L1Dcache_entry, TBEs[in_msg.LineAddress]);
+        } else if (in_msg.Type == RubyRequestType:IFETCH) {
+          Entry L1Icache_entry := getL1ICacheEntry(in_msg.LineAddress);
+          if (is_valid(L1Icache_entry)) {
+            trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                    L1Icache_entry, TBEs[in_msg.LineAddress]);
+          } else {
+            Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
+            if (is_valid(L1Dcache_entry)) {
+              trigger(Event:L1_Replacement, in_msg.LineAddress,
+                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            }
+            if (L1Icache.cacheAvail(in_msg.LineAddress)) {
+              trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                      L1Icache_entry, TBEs[in_msg.LineAddress]);
+            } else {
+              Addr addr := L1Icache.cacheProbe(in_msg.LineAddress);
+              check_on_cache_probe(mandatoryQueue_in, addr);
+              trigger(Event:L1_Replacement, addr,
+                      getL1ICacheEntry(addr), TBEs[addr]);
+            }
+          }
+        } else {
+          // Data access
+          Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
+          if (is_valid(L1Dcache_entry)) {
+            trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                    L1Dcache_entry, TBEs[in_msg.LineAddress]);
+          } else {
+            Entry L1Icache_entry := getL1ICacheEntry(in_msg.LineAddress);
+            if (is_valid(L1Icache_entry)) {
+              trigger(Event:L1_Replacement, in_msg.LineAddress,
+                      L1Icache_entry, TBEs[in_msg.LineAddress]);
+            }
+            // Non-allocating accesses in GPU-WT/GPU-WB do not need cache space
+            bool no_alloc :=
+              (coherence_mode == 2 && in_msg.Type == RubyRequestType:ST) ||
+              ((coherence_mode == 2 || coherence_mode == 3) &&
+               (in_msg.Type == RubyRequestType:ATOMIC_RETURN ||
+                in_msg.Type == RubyRequestType:ATOMIC_NO_RETURN ||
+                in_msg.Type == RubyRequestType:Load_Linked ||
+                in_msg.Type == RubyRequestType:Store_Conditional));
+
+            if (no_alloc || L1Dcache.cacheAvail(in_msg.LineAddress)) {
+              trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            } else {
+              Addr addr := L1Dcache.cacheProbe(in_msg.LineAddress);
+              check_on_cache_probe(mandatoryQueue_in, addr);
+              trigger(Event:L1_Replacement, addr,
+                      getL1DCacheEntry(addr), TBEs[addr]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // ACTIONS
+  // =========================================================================
+
+  // ---- MESI Request Actions ----
+  action(a_issueGETS, "a", desc="Issue MESI GETS") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(ai_issueGETINSTR, "ai", desc="Issue MESI GET_INSTR") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GET_INSTR;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(b_issueGETX, "b", desc="Issue MESI GETX") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETX;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(c_issueUPGRADE, "c", desc="Issue MESI UPGRADE") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:UPGRADE;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  // ---- DeNovo / HCC Request Actions ----
+  action(ad_issueDNV_GETS, "ad", desc="Issue DeNovo DNV_GETS") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:DNV_GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(bd_issueDNV_GETX, "bd", desc="Issue DeNovo DNV_GETX") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:DNV_GETX;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(gd_issueDNV_PUTX, "gd", desc="Issue DeNovo DNV_PUTX") {
+    enqueue(requestL1Network_out, RequestMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:DNV_PUTX;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      if (cache_entry.Dirty) {
+        out_msg.MessageSize := MessageSizeType:Writeback_Data;
+        out_msg.DataBlk := cache_entry.DataBlk;
+      } else {
+        out_msg.MessageSize := MessageSizeType:Writeback_Control;
+      }
+    }
+  }
+
+  action(ah_issueHCC_READ, "ah", desc="Issue HCC_READ (GPU-WT/GPU-WB/Ifetch)") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:HCC_READ;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(gw_issueHCC_WT, "gw", desc="Issue GPU-WT word-granular write-through") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:HCC_WT;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.DataBlk := in_msg.WTData;
+        out_msg.writeMask := in_msg.writeMask;
+        out_msg.Dirty := true;
+        out_msg.MessageSize := MessageSizeType:Writeback_Data;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(gwb_issueHCC_WB, "gwb", desc="Issue GPU-WB word-granular dirty write-back") {
+    enqueue(requestL1Network_out, RequestMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:HCC_WB;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.writeMask := cache_entry.writeMask;
+      out_msg.Dirty := true;
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+    }
+  }
+
+  action(ga_issueHCC_AMO, "ga", desc="Issue remote AMO to L2") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:HCC_AMO;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.writeMask := in_msg.writeMask;
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(gll_issueHCC_LL, "gll", desc="Issue remote Load-Linked to L2") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:HCC_LL;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(gsc_issueHCC_SC, "gsc", desc="Issue remote Store-Conditional to L2") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:HCC_SC;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.DataBlk := in_msg.WTData;
+        out_msg.writeMask := in_msg.writeMask;
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  // ---- Forwarding & Writeback Actions (MESI & DeNovo) ----
+  action(d_sendDataToRequestor, "d", desc="send data to requestor") {
+    peek(requestL1Network_in, RequestMsg) {
+      enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+        assert(is_valid(cache_entry));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.DataBlk := cache_entry.DataBlk;
+        out_msg.Dirty := cache_entry.Dirty;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+
+  action(d2_sendDataToL2, "d2", desc="send data to the L2 cache because of M downgrade") {
+    enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+  }
+
+  action(dt_sendDataToRequestor_fromTBE, "dt", desc="send data to requestor from TBE") {
+    peek(requestL1Network_in, RequestMsg) {
+      enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+        assert(is_valid(tbe));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := tbe.Dirty;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+
+  action(d2t_sendDataToL2_fromTBE, "d2t", desc="send data to L2 from TBE") {
+    enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(tbe));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := tbe.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+  }
+
+  action(f_sendDataToL2, "f", desc="send data to the L2 cache") {
+    enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+    }
+  }
+
+  action(ft_sendDataToL2_fromTBE, "ft", desc="send data to the L2 cache from TBE") {
+    enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(tbe));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := tbe.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+    }
+  }
+
+  action(fi_sendInvAck, "fi", desc="send invalidate ack to requestor") {
+    peek(requestL1Network_in, RequestMsg) {
+      enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+        out_msg.AckCount := 1;
+      }
+    }
+  }
+
+  action(forward_eviction_to_cpu, "\cc", desc="sends eviction information to the processor") {
+    if (send_evictions) {
+      sequencer.evictionCallback(address);
+    }
+  }
+
+  action(g_issuePUTX, "g", desc="send data to the L2 cache") {
+    enqueue(requestL1Network_out, RequestMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:PUTX;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      if (cache_entry.Dirty) {
+        out_msg.MessageSize := MessageSizeType:Writeback_Data;
+        out_msg.DataBlk := cache_entry.DataBlk;
+      } else {
+        out_msg.MessageSize := MessageSizeType:Writeback_Control;
+      }
+    }
+  }
+
+  action(j_sendUnblock, "j", desc="send unblock to the L2 cache") {
+    enqueue(unblockNetwork_out, ResponseMsg, to_l2_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:UNBLOCK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.MessageSize := MessageSizeType:Response_Control;
+    }
+  }
+
+  action(jj_sendExclusiveUnblock, "\j", desc="send exclusive unblock to the L2 cache") {
+    enqueue(unblockNetwork_out, ResponseMsg, to_l2_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:EXCLUSIVE_UNBLOCK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.MessageSize := MessageSizeType:Response_Control;
+    }
+  }
+
+  // ---- Sequencer Hit/Miss Callback Actions ----
+  action(h_load_hit, "hd", desc="Notify sequencer the load completed") {
+    assert(is_valid(cache_entry));
+    L1Dcache.setMRU(cache_entry);
+    sequencer.readCallback(address, cache_entry.DataBlk);
+  }
+
+  action(h_ifetch_hit, "hi", desc="Notify sequencer the instruction fetch completed") {
+    assert(is_valid(cache_entry));
+    L1Icache.setMRU(cache_entry);
+    sequencer.readCallback(address, cache_entry.DataBlk);
+  }
+
+  action(hx_load_hit, "hx", desc="Notify sequencer the load/ifetch miss completed") {
+    assert(is_valid(cache_entry));
+    sequencer.readCallback(address, cache_entry.DataBlk, true);
+  }
+
+  action(hxi_ifetch_hit, "hxi", desc="Notify sequencer the ifetch miss completed") {
+    assert(is_valid(cache_entry));
+    L1Icache.setMRU(cache_entry);
+    sequencer.readCallback(address, cache_entry.DataBlk, true);
+  }
+
+  action(hh_store_hit, "\h", desc="Notify sequencer that store completed") {
+    assert(is_valid(cache_entry));
+    L1Dcache.setMRU(cache_entry);
+    sequencer.writeCallback(address, cache_entry.DataBlk);
+    cache_entry.Dirty := true;
+  }
+
+  action(hhx_store_hit, "\hx", desc="Notify sequencer that store miss completed") {
+    assert(is_valid(cache_entry));
+    L1Dcache.setMRU(cache_entry);
+    sequencer.writeCallback(address, cache_entry.DataBlk, true);
+    cache_entry.Dirty := true;
+  }
+
+  action(gwb_store_hit_local, "gsh", desc="GPU-WB local store hit (no coalescing to preserve writeMask)") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      assert(is_valid(cache_entry));
+      L1Dcache.setMRU(cache_entry);
+      cache_entry.writeMask.orMask(in_msg.writeMask);
+      cache_entry.Dirty := true;
+      sequencer.writeUniqueCallback(address, cache_entry.DataBlk);
+    }
+  }
+
+  action(gwb_store_miss_complete, "gsm", desc="GPU-WB store miss complete after L2 fill") {
+    assert(is_valid(cache_entry));
+    assert(is_valid(tbe));
+    L1Dcache.setMRU(cache_entry);
+    cache_entry.writeMask.clear();
+    cache_entry.writeMask.orMask(tbe.writeMask);
+    cache_entry.Dirty := true;
+    sequencer.writeUniqueCallback(address, cache_entry.DataBlk);
+  }
+
+  action(gwt_store_hit_complete, "gwth", desc="GPU-WT store hit complete after WB_ACK") {
+    assert(is_valid(cache_entry));
+    assert(is_valid(tbe));
+    L1Dcache.setMRU(cache_entry);
+    cache_entry.DataBlk.copyPartial(tbe.DataBlk, tbe.writeMask);
+    sequencer.writeUniqueCallback(address, cache_entry.DataBlk);
+  }
+
+  action(gwt_store_miss_complete, "gwtm", desc="GPU-WT store miss complete after WB_ACK (no-write-alloc)") {
+    assert(is_valid(tbe));
+    sequencer.writeUniqueCallback(address, tbe.DataBlk);
+  }
+
+  action(ga_amo_complete, "gam", desc="Complete remote AMO with old value from L2") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.DataBlk := in_msg.DataBlk;
+      sequencer.atomicCallback(address, tbe.DataBlk, true, MachineType:L2Cache);
+    }
+  }
+
+  action(gll_ll_complete, "gllc", desc="Complete remote LL with data from L2") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.DataBlk := in_msg.DataBlk;
+      sequencer.readCallback(address, tbe.DataBlk, true, MachineType:L2Cache);
+    }
+  }
+
+  action(gsc_sc_success_complete, "gscs", desc="Complete remote SC success") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.DataBlk := in_msg.DataBlk;
+      sequencer.writeCallbackScRemote(address, tbe.DataBlk, true, true, MachineType:L2Cache);
+    }
+  }
+
+  action(gsc_sc_fail_complete, "gscf", desc="Complete remote SC failure") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.DataBlk := in_msg.DataBlk;
+      sequencer.writeCallbackScRemote(address, tbe.DataBlk, false, true, MachineType:L2Cache);
+    }
+  }
+
+  // ---- Whole-L1D HCC Actions ----
+  action(hcc_do_inv_all, "hinv", desc="Invalidate all clean lines in L1D") {
+    int inv_cnt := L1Dcache.invalidateCleanEntries();
+    sequencer.hccInvAllCallback(inv_cnt);
+  }
+
+  action(hcc_flush_line_done, "hfl", desc="Notify sequencer one dirty line finished flushing") {
+    sequencer.hccFlushLineCallback();
+  }
+
+  // ---- TBE & Cache Entry Management Actions ----
+  action(i_allocateTBE, "i", desc="Allocate TBE") {
+    check_allocate(TBEs);
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    tbe.Dirty := false;
+    tbe.pendingAcks := 0;
+    tbe.isLoadLinked := false;
+    tbe.writeMask.clear();
+    if (is_valid(cache_entry)) {
+      tbe.Dirty := cache_entry.Dirty;
+      tbe.DataBlk := cache_entry.DataBlk;
+      tbe.writeMask := cache_entry.writeMask;
+    }
+  }
+
+  action(it_saveWriteReqToTBE, "it", desc="Save pending store writeMask/WTData into TBE") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      assert(is_valid(tbe));
+      tbe.writeMask := in_msg.writeMask;
+      tbe.DataBlk := in_msg.WTData;
+    }
+  }
+
+  action(k_popMandatoryQueue, "k", desc="Pop mandatory queue") {
+    mandatoryQueue_in.dequeue(clockEdge());
+  }
+
+  action(l_popRequestQueue, "l", desc="Pop incoming request queue") {
+    requestL1Network_in.dequeue(clockEdge());
+  }
+
+  action(o_popIncomingResponseQueue, "o", desc="Pop incoming response queue") {
+    responseL1Network_in.dequeue(clockEdge());
+  }
+
+  action(s_deallocateTBE, "s", desc="Deallocate TBE") {
+    TBEs.deallocate(address);
+    unset_tbe();
+  }
+
+  action(u_writeDataToL1Cache, "u", desc="Write data to cache") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(cache_entry));
+      cache_entry.DataBlk := in_msg.DataBlk;
+      cache_entry.Dirty := in_msg.Dirty;
+      cache_entry.writeMask.clear();
+    }
+  }
+
+  action(q_updateAckCount, "q", desc="Update ack count") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.pendingAcks := tbe.pendingAcks - in_msg.AckCount;
+      APPEND_TRANSITION_COMMENT(in_msg.AckCount);
+      APPEND_TRANSITION_COMMENT(" p: ");
+      APPEND_TRANSITION_COMMENT(tbe.pendingAcks);
+    }
+  }
+
+  action(ff_deallocateL1CacheBlock, "\f", desc="Deallocate L1 cache block") {
+    if (L1Dcache.isTagPresent(address)) {
+      L1Dcache.deallocate(address);
+    } else if (L1Icache.isTagPresent(address)) {
+      L1Icache.deallocate(address);
+    }
+    unset_cache_entry();
+  }
+
+  action(oo_allocateL1DCacheBlock, "\o", desc="Allocate L1D cache block") {
+    if (is_invalid(cache_entry)) {
+      set_cache_entry(L1Dcache.allocate(address, new Entry));
+      cache_entry.writeMask.clear();
+      cache_entry.Dirty := false;
+    }
+  }
+
+  action(pp_allocateL1ICacheBlock, "\p", desc="Allocate L1I cache block") {
+    if (is_invalid(cache_entry)) {
+      set_cache_entry(L1Icache.allocate(address, new Entry));
+      cache_entry.writeMask.clear();
+      cache_entry.Dirty := false;
+    }
+  }
+
+  action(z_stallAndWaitMandatoryQueue, "\z", desc="Stall and wait the L1 mandatory request queue") {
+    stall_and_wait(mandatoryQueue_in, address);
+  }
+
+  action(z_stallAndWaitL1RequestQueue, "\zreq", desc="Stall and wait the L1 forwarded request queue") {
+    stall_and_wait(requestL1Network_in, address);
+  }
+
+  action(kd_wakeUpDependents, "kd", desc="wake-up dependents") {
+    wakeUpBuffers(address);
+  }
+
+  action(uu_profileInstMiss, "\uim", desc="Profile the demand I$ miss") {
+    L1Icache.profileDemandMiss();
+  }
+
+  action(uu_profileInstHit, "\uih", desc="Profile the demand I$ hit") {
+    L1Icache.profileDemandHit();
+  }
+
+  action(uu_profileDataMiss, "\udm", desc="Profile the demand D$ miss") {
+    L1Dcache.profileDemandMiss();
+  }
+
+  action(uu_profileDataHit, "\udh", desc="Profile the demand D$ hit") {
+    L1Dcache.profileDemandHit();
+  }
+
+  action(ll_scheduleLoadLinkedLockTimeout, "ll", desc="Schedule LL/SC lock timeout") {
+    llscLockTimerTable.set(address, clockEdge() + cyclesToTicks(llsc_lock_timeout_latency));
+  }
+
+  action(ll_unsetLoadLinkedLockTimer, "\ll", desc="Unset LL/SC lock timer") {
+    llscLockTimerTable.unset(address);
+  }
+
+  action(ll_markLoadLinked, "llm", desc="Set the isLoadLinked flag") {
+    assert(is_valid(tbe));
+    tbe.isLoadLinked := true;
+  }
+
+  // =========================================================================
+  // TRANSITIONS
+  // =========================================================================
+
+  // ---- Whole-L1D HCC invalidation (safe in any state since Sequencer drains first) ----
+  transition({NP, I, S, E, M, C, DNV_M, G_M}, HCC_Inv_All) {
+    hcc_do_inv_all;
+    k_popMandatoryQueue;
+  }
+
+  // ---- Stalls in all transient states ----
+  transition({IS, IM, IS_I, M_I, SM, SINK_WB_ACK,
+              DNV_IS, DNV_IM, DNV_SM, DNV_MI, DNV_SINK_WB_ACK,
+              G_IS, G_IM, G_WT_HIT, G_WT_MISS, G_MI, G_MFLUSH, G_AMO, G_LL, G_SC},
+             {Load, Ifetch, Store, Load_Linked,
+              Dnv_Load, Dnv_Store, Dnv_Load_Linked, Hcc_Ifetch,
+              G_Load, Gwt_Store, Gwb_Store, G_Atomic, G_LL, G_SC,
+              L1_Replacement, HCC_Flush_Line}) {
+    z_stallAndWaitMandatoryQueue;
+  }
+
+  transition({LLSC_E, LLSC_M, DNV_LLSC_M}, L1_Replacement) {
+    z_stallAndWaitMandatoryQueue;
+  }
+
+  transition({LLSC_E, LLSC_M, DNV_LLSC_M}, {Fwd_GETS, Fwd_GETX, Fwd_GET_INSTR, Inv}) {
+    z_stallAndWaitL1RequestQueue;
+  }
+
+  // Idle replacements
+  transition({NP, I}, L1_Replacement) {
+    ff_deallocateL1CacheBlock;
+  }
+
+  // Defensive flush on non-dirty lines
+  transition({NP, I, C, S, E, M, DNV_M}, HCC_Flush_Line) {
+    hcc_flush_line_done;
+    k_popMandatoryQueue;
+  }
+
+  // =========================================================================
+  // MODE 0: MESI TRANSITIONS (identical to gem5 MESI_Two_Level)
+  // =========================================================================
+
+  transition({NP, I}, Load, IS) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    a_issueGETS;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Load_Linked, IM) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    ll_markLoadLinked;
+    b_issueGETX;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Ifetch, IS) {
+    pp_allocateL1ICacheBlock;
+    i_allocateTBE;
+    ai_issueGETINSTR;
+    uu_profileInstMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Store, IM) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    b_issueGETX;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Inv) {
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition({S, E, M}, Load) {
+    h_load_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition({S, E, M}, Ifetch) {
+    h_ifetch_hit;
+    uu_profileInstHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(S, Load_Linked, SM) {
+    i_allocateTBE;
+    ll_markLoadLinked;
+    c_issueUPGRADE;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(S, Store, SM) {
+    i_allocateTBE;
+    c_issueUPGRADE;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(S, L1_Replacement, I) {
+    forward_eviction_to_cpu;
+    ff_deallocateL1CacheBlock;
+  }
+
+  transition(S, Inv, I) {
+    forward_eviction_to_cpu;
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition({E, M}, Store, M) {
+    hh_store_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(E, L1_Replacement, M_I) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    g_issuePUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  transition(E, Inv, I) {
+    forward_eviction_to_cpu;
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition(E, Fwd_GETX, I) {
+    forward_eviction_to_cpu;
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(E, {Fwd_GETS, Fwd_GET_INSTR}, S) {
+    d_sendDataToRequestor;
+    d2_sendDataToL2;
+    l_popRequestQueue;
+  }
+
+  transition(E, Load_Linked, LLSC_E) {
+    h_load_hit;
+    uu_profileDataHit;
+    ll_scheduleLoadLinkedLockTimeout;
+    k_popMandatoryQueue;
+  }
+
+  transition(M, L1_Replacement, M_I) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    g_issuePUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  transition(M_I, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(M, Inv, I) {
+    forward_eviction_to_cpu;
+    f_sendDataToL2;
+    l_popRequestQueue;
+  }
+
+  transition(M_I, Inv, SINK_WB_ACK) {
+    ft_sendDataToL2_fromTBE;
+    l_popRequestQueue;
+  }
+
+  transition(M, Fwd_GETX, I) {
+    forward_eviction_to_cpu;
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(M, {Fwd_GETS, Fwd_GET_INSTR}, S) {
+    d_sendDataToRequestor;
+    d2_sendDataToL2;
+    l_popRequestQueue;
+  }
+
+  transition(M, Load_Linked, LLSC_M) {
+    h_load_hit;
+    uu_profileDataHit;
+    ll_scheduleLoadLinkedLockTimeout;
+    k_popMandatoryQueue;
+  }
+
+  transition(M_I, Fwd_GETX, SINK_WB_ACK) {
+    dt_sendDataToRequestor_fromTBE;
+    l_popRequestQueue;
+  }
+
+  transition(M_I, {Fwd_GETS, Fwd_GET_INSTR}, SINK_WB_ACK) {
+    dt_sendDataToRequestor_fromTBE;
+    d2t_sendDataToL2_fromTBE;
+    l_popRequestQueue;
+  }
+
+  transition({IS, IS_I}, Inv, IS_I) {
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition(IS, Data_all_Acks, S) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, Data_all_Acks, I) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, DataS_fromL1, S) {
+    u_writeDataToL1Cache;
+    j_sendUnblock;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, DataS_fromL1, I) {
+    u_writeDataToL1Cache;
+    j_sendUnblock;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({IS, IS_I}, Data_Exclusive, E) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IM, Inv, IM) {
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition(IM, Data, SM) {
+    u_writeDataToL1Cache;
+    q_updateAckCount;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(IM, Data_all_Acks, M) {
+    u_writeDataToL1Cache;
+    hhx_store_hit;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IM, LLSC_Data_all_Acks, LLSC_E) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    ll_scheduleLoadLinkedLockTimeout;
+    kd_wakeUpDependents;
+  }
+
+  transition(SM, Inv, IM) {
+    forward_eviction_to_cpu;
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition({SM, IM}, Ack) {
+    q_updateAckCount;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(SM, Ack_all, M) {
+    jj_sendExclusiveUnblock;
+    hhx_store_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(SM, LLSC_Ack_all, LLSC_E) {
+    jj_sendExclusiveUnblock;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    ll_scheduleLoadLinkedLockTimeout;
+    kd_wakeUpDependents;
+  }
+
+  transition(SINK_WB_ACK, Inv) {
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition(SINK_WB_ACK, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({LLSC_E, LLSC_M}, {Load, Load_Linked}) {
+    h_load_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition({LLSC_E, LLSC_M}, Store, LLSC_M) {
+    hh_store_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition({LLSC_E, LLSC_M}, Ifetch) {
+    h_ifetch_hit;
+    uu_profileInstHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(LLSC_E, LLSC_Timeout, E) {
+    ll_unsetLoadLinkedLockTimer;
+    kd_wakeUpDependents;
+  }
+
+  transition(LLSC_M, LLSC_Timeout, M) {
+    ll_unsetLoadLinkedLockTimer;
+    kd_wakeUpDependents;
+  }
+
+  // =========================================================================
+  // SOFTWARE-COHERENT IFETCH & SHARED CLEAN (C) TRANSITIONS (Modes 1, 2, 3)
+  // =========================================================================
+
+  transition({NP, I}, Hcc_Ifetch, G_IS) {
+    pp_allocateL1ICacheBlock;
+    i_allocateTBE;
+    ah_issueHCC_READ;
+    uu_profileInstMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({C, DNV_M, DNV_LLSC_M, G_M}, Hcc_Ifetch) {
+    h_ifetch_hit;
+    uu_profileInstHit;
+    k_popMandatoryQueue;
+  }
+
+  // Clean replacement is silent (no L2 notification, L2 does not track SW-coherent readers)
+  transition(C, L1_Replacement, I) {
+    forward_eviction_to_cpu;
+    ff_deallocateL1CacheBlock;
+  }
+
+  // =========================================================================
+  // MODE 1: DENOVO (DeNovoSync) TRANSITIONS
+  // =========================================================================
+
+  transition({NP, I}, Dnv_Load, DNV_IS) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    ad_issueDNV_GETS;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(DNV_IS, HCC_Data, C) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({C, DNV_M, DNV_LLSC_M}, Dnv_Load) {
+    h_load_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Dnv_Store, DNV_IM) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    bd_issueDNV_GETX;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(C, Dnv_Store, DNV_IM) {
+    i_allocateTBE;
+    bd_issueDNV_GETX;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Dnv_Load_Linked, DNV_IM) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    ll_markLoadLinked;
+    bd_issueDNV_GETX;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(C, Dnv_Load_Linked, DNV_IM) {
+    i_allocateTBE;
+    ll_markLoadLinked;
+    bd_issueDNV_GETX;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(DNV_IM, Data, DNV_SM) {
+    u_writeDataToL1Cache;
+    q_updateAckCount;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(DNV_IM, {Data_all_Acks, Data_Exclusive}, DNV_M) {
+    u_writeDataToL1Cache;
+    hhx_store_hit;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(DNV_IM, LLSC_Data_all_Acks, DNV_LLSC_M) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    ll_scheduleLoadLinkedLockTimeout;
+    kd_wakeUpDependents;
+  }
+
+  transition({DNV_IM, DNV_SM}, Ack) {
+    q_updateAckCount;
+    o_popIncomingResponseQueue;
+  }
+
+  transition(DNV_SM, Ack_all, DNV_M) {
+    jj_sendExclusiveUnblock;
+    hhx_store_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(DNV_SM, LLSC_Ack_all, DNV_LLSC_M) {
+    jj_sendExclusiveUnblock;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    ll_scheduleLoadLinkedLockTimeout;
+    kd_wakeUpDependents;
+  }
+
+  transition({DNV_M, DNV_LLSC_M}, Dnv_Store) {
+    hh_store_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(DNV_M, Dnv_Load_Linked, DNV_LLSC_M) {
+    h_load_hit;
+    uu_profileDataHit;
+    ll_scheduleLoadLinkedLockTimeout;
+    k_popMandatoryQueue;
+  }
+
+  transition(DNV_LLSC_M, Dnv_Load_Linked) {
+    h_load_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(DNV_LLSC_M, LLSC_Timeout, DNV_M) {
+    ll_unsetLoadLinkedLockTimer;
+    kd_wakeUpDependents;
+  }
+
+  transition(DNV_M, L1_Replacement, DNV_MI) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    gd_issueDNV_PUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  transition(DNV_MI, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Forwarded requests from L2 to DeNovo owner
+  transition(DNV_M, Inv, I) {
+    forward_eviction_to_cpu;
+    f_sendDataToL2;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_M, Fwd_GETX, I) {
+    forward_eviction_to_cpu;
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_M, {Fwd_GETS, Fwd_GET_INSTR}, C) {
+    d_sendDataToRequestor;
+    d2_sendDataToL2;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_MI, Inv, DNV_SINK_WB_ACK) {
+    ft_sendDataToL2_fromTBE;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_MI, Fwd_GETX, DNV_SINK_WB_ACK) {
+    dt_sendDataToRequestor_fromTBE;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_MI, {Fwd_GETS, Fwd_GET_INSTR}, DNV_SINK_WB_ACK) {
+    dt_sendDataToRequestor_fromTBE;
+    d2t_sendDataToL2_fromTBE;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_SINK_WB_ACK, Inv) {
+    fi_sendInvAck;
+    l_popRequestQueue;
+  }
+
+  transition(DNV_SINK_WB_ACK, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // =========================================================================
+  // MODES 2 & 3: GPU-WT and GPU-WB TRANSITIONS
+  // =========================================================================
+
+  // Loads (shared by GPU-WT and GPU-WB)
+  transition({NP, I}, G_Load, G_IS) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    ah_issueHCC_READ;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_IS, HCC_Data, C) {
+    u_writeDataToL1Cache;
+    hx_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({C, G_M}, G_Load) {
+    h_load_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  // GPU-WT Stores (write-through, no-write-allocate)
+  transition(C, Gwt_Store, G_WT_HIT) {
+    i_allocateTBE;
+    it_saveWriteReqToTBE;
+    gw_issueHCC_WT;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_WT_HIT, WB_Ack, C) {
+    gwt_store_hit_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({NP, I}, Gwt_Store, G_WT_MISS) {
+    i_allocateTBE;
+    it_saveWriteReqToTBE;
+    gw_issueHCC_WT;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_WT_MISS, WB_Ack, I) {
+    gwt_store_miss_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // GPU-WB Stores (write-back, write-allocate, word-granular dirty writeMask)
+  transition({C, G_M}, Gwb_Store, G_M) {
+    gwb_store_hit_local;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Gwb_Store, G_IM) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    it_saveWriteReqToTBE;
+    ah_issueHCC_READ;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_IM, HCC_Data, G_M) {
+    u_writeDataToL1Cache;
+    gwb_store_miss_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // GPU-WB Dirty Replacement & Whole-Cache Flush
+  transition(G_M, L1_Replacement, G_MI) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    gwb_issueHCC_WB;
+    ff_deallocateL1CacheBlock;
+  }
+
+  transition(G_MI, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(G_M, HCC_Flush_Line, G_MFLUSH) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    gwb_issueHCC_WB;
+    ff_deallocateL1CacheBlock;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_MFLUSH, WB_Ack, I) {
+    hcc_flush_line_done;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // GPU-WT & GPU-WB Remote Atomics / LL / SC at L2
+  // If line is dirty in GPU-WB (G_M), write back first then retry the sync op
+  transition(G_M, {G_Atomic, G_LL, G_SC}, G_MI) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    gwb_issueHCC_WB;
+    ff_deallocateL1CacheBlock;
+    z_stallAndWaitMandatoryQueue;
+  }
+
+  transition(C, G_Atomic, G_AMO) {
+    forward_eviction_to_cpu;
+    ff_deallocateL1CacheBlock;
+    i_allocateTBE;
+    ga_issueHCC_AMO;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, G_Atomic, G_AMO) {
+    i_allocateTBE;
+    ga_issueHCC_AMO;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_AMO, HCC_AMO_Ack, I) {
+    ga_amo_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(C, G_LL, G_LL) {
+    forward_eviction_to_cpu;
+    ff_deallocateL1CacheBlock;
+    i_allocateTBE;
+    gll_issueHCC_LL;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, G_LL, G_LL) {
+    i_allocateTBE;
+    gll_issueHCC_LL;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_LL, HCC_LL_Data, I) {
+    gll_ll_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(C, G_SC, G_SC) {
+    forward_eviction_to_cpu;
+    ff_deallocateL1CacheBlock;
+    i_allocateTBE;
+    gsc_issueHCC_SC;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, G_SC, G_SC) {
+    i_allocateTBE;
+    gsc_issueHCC_SC;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_SC, HCC_SC_Success, I) {
+    gsc_sc_success_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(G_SC, HCC_SC_Fail, I) {
+    gsc_sc_fail_complete;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+}

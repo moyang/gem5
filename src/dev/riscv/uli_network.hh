@@ -1,0 +1,128 @@
+/*
+ * Cycle-Accurate Inter-Processor User-Level Interrupt (ULI) Mesh Network
+ * and Per-Core ULI Hardware Unit for Direct Task Stealing (DTS).
+ *
+ * Models the ISCA 2020 hardware specification:
+ *   - R x C 2D mesh with XY routing
+ *   - 2 virtual channels (VC0 = Request, VC1 = Response) for deadlock freedom
+ *   - Configurable channel latency (1 cycle) and router latency (1 cycle)
+ *   - Single-word messages with per-link contention/buffering tracking
+ *   - Per-core ULI hardware unit with 1-entry request buffer and 1-entry
+ *     response buffer; replies with NACK when ULI is disabled or buffer full
+ */
+
+#ifndef __DEV_RISCV_ULI_NETWORK_HH__
+#define __DEV_RISCV_ULI_NETWORK_HH__
+
+#include <cstdint>
+#include <unordered_set>
+#include <vector>
+
+#include "base/statistics.hh"
+#include "cpu/base.hh"
+#include "params/UliNetwork.hh"
+#include "sim/clocked_object.hh"
+
+namespace gem5
+{
+
+namespace RiscvISA
+{
+
+class UliNetwork : public ClockedObject
+{
+  public:
+    PARAMS(UliNetwork);
+
+    UliNetwork(const Params &p);
+    ~UliNetwork() override;
+
+    void init() override;
+
+    static UliNetwork *instance() { return _instance; }
+
+    // Called from RISC-V custom ULI CSR reads/writes
+    void sendReq(int src_core, uint64_t val);
+    uint64_t recvResp(int core_id);
+    uint64_t recvReq(int core_id);
+    void sendResp(int src_core, uint64_t val);
+
+    // Called from RiscvFault::invoke and uret for latency/overhead profiling
+    void notifyInterruptTaken(int core_id);
+    void notifyHandlerExit(int core_id);
+    // Called when ustatus.uie transitions to 0: NACK any unaccepted pending req
+    void notifyUieDisabled(int core_id);
+
+    int numCores() const { return cpus.size(); }
+
+  private:
+    static UliNetwork *_instance;
+
+    struct CoreUliUnit
+    {
+        bool reqBufValid = false;
+        uint32_t reqBufSrc = 0;
+        uint64_t reqBufPayload = 0;
+        Tick reqArrivedTick = 0;
+
+        bool respBufValid = false;
+        uint32_t respBufStatus = 0; // 0 = ACK, 1 = NACK
+        uint32_t respBufSrc = 0;
+        uint64_t respBufPayload = 0;
+
+        Cycles pendingReqSentCycle = Cycles(0);
+        bool waitingForResp = false;
+
+        bool inHandler = false;
+        Tick handlerEnterTick = 0;
+    };
+
+    [[maybe_unused]] int numRows;
+    int numCols;
+    Cycles channelLatency;
+    Cycles routerLatency;
+
+    std::vector<BaseCPU *> cpus;
+    std::vector<int> routerIds;
+    std::unordered_set<int> bigCoreIds;
+    std::vector<CoreUliUnit> units;
+
+    // Per-link occupancy: [node][dir (0=E,1=W,2=S,3=N)][vc (0=req,1=resp)]
+    std::vector<Cycles> linkFreeCycle;
+
+    Cycles &linkBusyUntil(int node, int dir, int vc)
+    {
+        return linkFreeCycle[(node * 4 + dir) * 2 + vc];
+    }
+
+    Cycles routeMessage(int src, int dst, int vc, int &hops_out);
+    void deliverReq(int src, int dst, uint64_t payload);
+    void deliverResp(int src, int dst, uint32_t status, uint64_t payload);
+
+    struct UliStats : public statistics::Group
+    {
+        UliStats(statistics::Group *parent);
+
+        statistics::Scalar reqsSent;
+        statistics::Scalar respsAck;
+        statistics::Scalar respsNack;
+        statistics::Scalar totalHops;
+        statistics::Scalar totalNetLatencyCycles;
+        statistics::Scalar totalRoundTripCycles;
+        statistics::Scalar roundTripsCompleted;
+        statistics::Scalar linkBusyCycles;
+        statistics::Scalar tinyInterruptCount;
+        statistics::Scalar tinyInterruptLatencyCycles;
+        statistics::Scalar bigInterruptCount;
+        statistics::Scalar bigInterruptLatencyCycles;
+        statistics::Scalar totalHandlerCycles;
+        statistics::Scalar handlersCompleted;
+        statistics::Scalar reqBytes;
+        statistics::Scalar respBytes;
+    } stats;
+};
+
+} // namespace RiscvISA
+} // namespace gem5
+
+#endif // __DEV_RISCV_ULI_NETWORK_HH__

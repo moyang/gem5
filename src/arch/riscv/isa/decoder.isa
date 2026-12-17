@@ -1427,6 +1427,16 @@ decode QUADRANT default Unknown::unknown() {
                                 Mem = 0;
                             }
                         }}, mem_flags=[CACHE_BLOCK_ZERO]);
+                        0x10: hcc_inval_all({{
+                            Mem = 0;
+                        }}, mem_flags=[INVALIDATE, DST_POC, WHOLE_CACHE],
+                            inst_flags=[IsReadBarrier, IsWriteBarrier,
+                                        IsNonSpeculative, IsSerializeAfter]);
+                        0x11: hcc_flush_all({{
+                            Mem = 0;
+                        }}, mem_flags=[CLEAN, INVALIDATE, DST_POC, WHOLE_CACHE],
+                            inst_flags=[IsReadBarrier, IsWriteBarrier,
+                                        IsNonSpeculative, IsSerializeAfter]);
                     }
                 }
             }
@@ -5758,6 +5768,17 @@ decode QUADRANT default Unknown::unknown() {
                         0x1: ebreak({{
                             return executeEBreakOrSemihosting(xc);
                         }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                        0x2: uret({{
+                            STATUS status = xc->readMiscReg(MISCREG_STATUS);
+                            status.uie = status.upie;
+                            status.upie = 1;
+                            xc->setMiscReg(MISCREG_STATUS, status);
+                            NPC = rvSext(xc->readMiscReg(MISCREG_UEPC));
+                            if (auto *uli = UliNetwork::instance()) {
+                                uli->notifyHandlerExit(xc->tcBase()->cpuId());
+                            }
+                        }}, IsSerializeAfter, IsNonSpeculative, IsReturn,
+                            No_OpClass);
                     }
                     0x8: decode RS2 {
                         0x2: sret({{

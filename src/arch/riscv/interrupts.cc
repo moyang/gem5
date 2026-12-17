@@ -29,6 +29,7 @@
 
 
 #include "arch/riscv/interrupts.hh"
+#include "sim/full_system.hh"
 
 namespace gem5
 {
@@ -61,6 +62,12 @@ Interrupts::globalMask() const
 {
     INTERRUPT mask = 0;
     STATUS status = tc->readMiscReg(MISCREG_STATUS);
+    if (!FullSystem) {
+        if (status.uie) {
+            mask = (1ULL << INT_SOFTWARE_USER);
+        }
+        return std::bitset<NumInterruptTypes>(mask);
+    }
     MISA misa = tc->readMiscRegNoEffect(MISCREG_ISA);
     INTERRUPT mideleg = 0;
     if (misa.rvs) {
@@ -128,7 +135,8 @@ Interrupts::getInterrupt()
             INT_EXT_MACHINE, INT_SOFTWARE_MACHINE, INT_TIMER_MACHINE,
             INT_EXT_SUPER, INT_SOFTWARE_SUPER, INT_TIMER_SUPER,
             INT_EXT_SUPER_GUEST, INT_EXT_VIRTUAL_SUPER,
-            INT_SOFTWARE_VIRTUAL_SUPER, INT_TIMER_VIRTUAL_SUPER
+            INT_SOFTWARE_VIRTUAL_SUPER, INT_TIMER_VIRTUAL_SUPER,
+            INT_SOFTWARE_USER
         };
         for (const int &id : interrupt_order) {
             if (checkInterrupt(id) && mask[id]) {

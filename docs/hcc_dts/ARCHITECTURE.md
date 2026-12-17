@@ -1,0 +1,155 @@
+# Heterogeneous Cache Coherence (HCC) and Direct Task Stealing (DTS) in gem5 v26
+
+This document describes the microarchitectural, coherence-protocol, ISA, interconnect, and runtime infrastructure implemented on top of upstream **gem5 v26.0.0.0** to reproduce and re-evaluate:
+
+> Moyang Wang, Tuan Ta, Lin Cheng, and Christopher Batten,  
+> *"Efficiently Supporting Dynamic Task Parallelism on Heterogeneous Cache-Coherent Systems,"*  
+> Proceedings of the 47th Annual International Symposium on Computer Architecture (**ISCA 2020**), DOI: `10.1109/ISCA45697.2020.00025`.
+
+In addition to reproducing every baseline and proposed configuration from the ISCA 2020 paper (`MESI`, `DeNovoSync`, `GPU-WT`, `GPU-WB`, and `DTS` with User-Level Interrupts on `big.TINY`), this infrastructure compiles **both** `HCC_Two_Level` and gem5's production **Arm AMBA 5 CHI** coherence protocol into a single multi-protocol binary (`build_opts/RISCV_HCC`) so all coherence models run on the exact same RV64GC cores, Garnet 3.0 2D mesh, banked L2/HN-F, and DRAM channels.
+
+---
+
+## 1. System Architecture Overview (`configs/hcc_dts/big_tiny_mesh.py`)
+
+The simulation runner builds the heterogeneous `big.TINY` tiled manycore from Table II and Figure 1 of the paper:
+
+| Component | Paper Specification (Table II) | gem5 v26 Implementation |
+|---|---|---|
+| **ISA** | RV64GC | `RiscvISA` (RV64GC + custom ULI & whole-L1D cache ops) |
+| **Big Core** | 4-way O3, 16-entry LQ/SQ, 128 PhysRegs, 128 ROB, 64KB 2-way L1I & L1D (1-cycle) | `RiscvO3CPU` (`fetchWidth=decodeWidth=renameWidth=issueWidth=commitWidth=4`, `LQEntries=16`, `SQEntries=16`, `numPhysIntRegs=numPhysFloatRegs=128`, `numROBEntries=128`) |
+| **Tiny Core** | Single-issue in-order, 1-cycle non-memory execute, 4KB 2-way L1I & L1D (1-cycle) | `RiscvTimingSimpleCPU` + exact 6-bucket `execBreakdown` cycle accounting |
+| **Shared L2** | Banked, 8-way, 512KB/bank (8 banks on 8×8; 32 banks on 8×32), 4-cycle data / 2-cycle tag | `HCC_Two_Level` `L2Cache_Controller` or `CHI_HNF` (`512kB`, 8-way, bottom row) |
+| **On-Chip Network** | 8×8 (64-core) or 8×32 (256-core) 2D mesh, XY routing, 16B/flit, 1-cycle link & router | `GarnetNetwork` (Garnet 3.0), `ni_flit_size=16`, `vcs_per_vnet=4`, link weights `EW=1, NS=2` |
+| **Main Memory** | 8 channels (16 GB/s) on 8×8; 32 channels (64 GB/s) on 8×32 | `SimpleMemory` (`2GB/s`, `40ns` per bottom-row bank, interleaved by cache-line bank bits) |
+| **Placement** | 4 Big Cores evenly spaced on bottom row adjacent to L2/DRAM; Core 0 is Big Core 0 | `compute_placement()` assigns Big Cores to `bottom_row * num_cols + i * (num_cols // 4)` |
+
+### Supported System Configurations (`--config`)
+
+- **Homogeneous baselines**: `serial_io` (1 Tiny), `o3x1`, `o3x4`, `o3x8` (Big cores, MESI), `o3x8_chi` (8 Big cores, Arm AMBA 5 CHI).
+- **Homogeneous-coherence `big.TINY` (4 Big + 60 Tiny on 8×8; 4 Big + 252 Tiny on 8×32)**:
+  - `bt_mesi`: Full hardware MESI on all Big and Tiny cores.
+  - `bt_chi`: Full Arm AMBA 5 CHI (`CHI_RNF` per core, `CHI_HNF` banked L2 + snoop filter, `CHI_SNF_MainMem` banked DRAM) on the identical Garnet 3.0 mesh.
+- **Heterogeneous Cache Coherence (`big.TINY`, Big=MESI, Tiny=SW-Coherent)**:
+  - `bt_hcc_dnv`: Tiny cores use **DeNovoSync** (`hcc_coherence_mode = 1`).
+  - `bt_hcc_gwt`: Tiny cores use **GPU-WT** (`hcc_coherence_mode = 2`).
+  - `bt_hcc_gwb`: Tiny cores use **GPU-WB** (`hcc_coherence_mode = 3`).
+- **Direct Task Stealing (`big.TINY`, HCC + ULI hardware mesh)**:
+  - `bt_hcc_dts_dnv`, `bt_hcc_dts_gwt`, `bt_hcc_dts_gwb`.
+
+---
+
+## 2. Heterogeneous Cache Coherence Protocol (`HCC_Two_Level`)
+
+Files:
+- `src/mem/ruby/protocol/HCC_Two_Level.slicc`
+- `src/mem/ruby/protocol/HCC_Two_Level-msg.sm`
+- `src/mem/ruby/protocol/HCC_Two_Level-L1cache.sm`
+- `src/mem/ruby/protocol/HCC_Two_Level-L2cache.sm`
+- `src/mem/ruby/protocol/Kconfig`
+- `src/mem/ruby/protocol/RubySlicc_Exports.sm`, `RubySlicc_Types.sm`
+- `src/mem/ruby/system/Sequencer.{py,hh,cc}`, `RubyPort.cc`
+- `src/mem/ruby/structures/CacheMemory.{hh,cc}`, `src/mem/request.hh`
+
+### 2.1 Spandex-Style Unified Shared L2
+
+The shared banked L2 (`HCC_Two_Level-L2cache.sm`) acts as a Spandex-inspired coherence hub that seamlessly integrates MESI Big cores with software-coherent Tiny cores without requiring any directory sharer bitmask tracking for Tiny clean lines:
+
+- **L2 Stable & Transient States**:
+  - `NP` (not present), `SS` (shared by tracked MESI sharers), `M` (clean/dirty in L2, no exclusive owner), `MT` (exclusively owned by a MESI L1), `MT_DNV` (exclusively owned by a DeNovoSync L1).
+  - Transient states `I_HCC` (miss for SW-coherent op), `SS_HCC` (invalidating MESI sharers before applying an HCC write/AMO/SC at L2), `MT_HCC` (recalling a line from a MESI or DeNovo owner before applying an HCC op at L2).
+- **Zero Sharer Tracking for Clean Tiny Lines**:
+  - `DNV_GETS` and `HCC_READ` never add the requesting Tiny L1 to `L2.Sharers` and never generate back-invalidations. Instead, Tiny L1s hold clean lines in state `C` (`AccessPermission:Maybe_Stale`) and invalidate all clean lines in a single cycle on `hcc.inval.all`.
+- **Cross-Protocol Coherence Invariants**:
+  - If a Tiny core issues `HCC_READ`, `HCC_WT`, `HCC_WB`, `HCC_AMO`, or `HCC_LL` to a line currently owned by a Big core (`MT`) or a DeNovo core (`MT_DNV`), L2 transitions to `MT_HCC`, recalls the dirty data from the owner (`INV`), merges/applies the HCC operation atomically in L2, and responds to the Tiny core.
+  - If a Big core (`MESI`) or DeNovo core requests a line in `M` after GPU-WT/GPU-WB updates, L2 serves the merged line directly; modifying HCC ops on `SS` invalidate MESI sharers via `SS_HCC` first.
+
+### 2.2 Per-Core L1 Coherence Modes (`Sequencer.hcc_coherence_mode`)
+
+Each `L1Cache_Controller` and `Sequencer` is parameterized by `coherence_mode` (`0`–`3`):
+
+| Mode | Protocol | Clean Read State | Write Policy | Atomics (AMO) & LL/SC | Whole-L1D Cache Ops |
+|---|---|---|---|---|---|
+| `0` | **MESI** (Big & `bt_mesi`) | `S` / `E` | Write-back, write-allocate, hardware-coherent (`M`) | Local in L1 (`E`/`M` + `LLSC_E`/`LLSC_M`) | `hcc.inval.all` & `hcc.flush.all` are 1-cycle no-ops |
+| `1` | **DeNovoSync** | `C` (untracked) | Ownership-based (`DNV_GETX` → `DNV_M`) | Local in L1 after `DNV_GETX` (`DNV_M`, `DNV_LLSC_M`) | `hcc.inval.all` flashes `C → I` in 1 cycle; `hcc.flush.all` is no-op |
+| `2` | **GPU-WT** | `C` (untracked) | Word-granular write-through, no-write-allocate (`HCC_WT` with `WriteMask`) | Remote at L2 (`HCC_AMO`, `HCC_LL`/`HCC_SC` + `LLHolders`) | `hcc.inval.all` flashes `C → I` in 1 cycle; `hcc.flush.all` is no-op |
+| `3` | **GPU-WB** | `C` (untracked) | Word-granular write-back (`G_M` + per-line `WriteMask`), `noCoales=true` on store miss so distinct sub-line stores accumulate byte masks | Remote at L2 (`HCC_AMO`, `HCC_LL`/`HCC_SC` + `LLHolders`); if hit in local `G_M`, flushes dirty line to L2 first | `hcc.inval.all` flashes `C → I` in 1 cycle; `hcc.flush.all` drains all `G_M` lines to L2 via `HCC_WB` |
+
+### 2.3 Word-Granular `WriteMask` & Remote L2 Atomics / LL-SC
+
+- **False-Sharing Safety**: Under GPU-WT and GPU-WB, sibling tasks on different Tiny cores may write to distinct words of the same 64B cache line concurrently. `Sequencer::issueRequest()` populates the `RubyRequest` `WriteMask` with exact byte offsets and data (`WTData`), and `L1Cache_Entry.writeMask` ORs dirty byte masks across stores in `G_M`. On write-through (`HCC_WT`) or write-back (`HCC_WB`), L2 merges only masked bytes via `cache_entry.DataBlk.copyPartial(in_msg.DataBlk, in_msg.writeMask)`.
+- **Remote L2 AMOs**: For `coherence_mode` `2` and `3`, `Sequencer::makeRequest()` routes `pkt->isAtomicOp()` as `RubyRequestType_ATOMIC_RETURN`, carrying the `AtomicOpFunctor` in `WriteMask`. L2 executes `cache_entry.DataBlk.atomicPartial(...)` and returns the pre-op value via `HCC_AMO_ACK`.
+- **Remote L2 LL/SC**: Because GPU-WT and GPU-WB caches do not receive writer invalidations, local LL/SC monitors cannot detect remote writes. Instead, L1 forwards `Load_Linked` (`HCC_LL`) and `Store_Conditional` (`HCC_SC`) to L2. Each `L2Cache_Entry` maintains a `NetDest LLHolders` bitmask that records active LL reservations and is cleared on any write (`L1_GETX`, `L1_UPGRADE`, `DNV_GETX`, `HCC_WT`, `HCC_WB`, `HCC_AMO`, `HCC_SC_Hit`). `Sequencer::writeCallbackScRemote()` sets `pkt->req->setExtraData(scSuccess ? 1 : 0)` directly from L2's `HCC_SC_SUCCESS` / `HCC_SC_FAIL` response.
+
+### 2.4 Whole-L1D Cache Management Instructions
+
+Added under RISC-V `MISC-MEM` (`CBMOp` in `src/arch/riscv/isa/decoder.isa`):
+- **`hcc.inval.all`** (`FUNCT12 = 0x010`, encoding `0x0101200f` with `rs1 = sp`): sets `Request::WHOLE_CACHE | Request::INVALIDATE`. `Sequencer` drains in-flight requests, enqueues `RubyRequestType_HCC_INV_ALL`, and `CacheMemory::invalidateCleanEntries()` flashes all `AccessPermission_Maybe_Stale` (`C`) lines to `I` in a single cycle while leaving `DNV_M` / `G_M` (`AccessPermission_Read_Write`) intact.
+- **`hcc.flush.all`** (`FUNCT12 = 0x011`, encoding `0x0111200f` with `rs1 = sp`): sets `Request::WHOLE_CACHE | Request::CLEAN | Request::INVALIDATE`. On `GPU-WB` (`mode 3`), `Sequencer::hccFlushL1()` scans the L1D and issues `RubyRequestType_FLUSH` (`HCC_WB`) for every `AccessPermission_Read_Write` (`G_M`) line, stalling the core until all `WB_ACK`s return and recording `hcc.flushOps`, `hcc.flushLines`, and `hcc.flushCycles`.
+
+---
+
+## 3. RISC-V User-Level Interrupts (ULI) and `UliNetwork` Hardware Unit
+
+Files:
+- `src/dev/riscv/UliNetwork.py`, `uli_network.hh`, `uli_network.cc`, `SConscript`
+- `src/arch/riscv/fault_codes.hh`, `regs/misc.hh`, `isa.cc`, `interrupts.cc`, `faults.cc`, `isa/decoder.isa`, `isa/includes.isa`
+- `src/cpu/base.hh`, `src/cpu/o3/commit.cc`, `src/cpu/o3/fetch.cc`
+
+### 3.1 RISC-V N-Extension U-Mode Interrupts in SE Mode
+
+gem5 v26 removed legacy N-extension CSRs and guarded O3 interrupt fetch/commit with `FullSystem`. To model User-Level Interrupts cleanly in SE mode:
+1. Re-added U-mode interrupt CSRs in `regs/misc.hh` and `isa.cc`: `ustatus` (`0x000`), `uie` (`0x004`), `utvec` (`0x005`), `uscratch` (`0x040`), `uepc` (`0x041`), `ucause` (`0x042`), `utval` (`0x043`), `uip` (`0x044`), with `USI_MASK` enabled in `MI_MASK` and `CSRMasks[RV64]`.
+2. Re-added `INT_SOFTWARE_USER = 0` in `fault_codes.hh` and `interrupts.cc` (`globalMask()` enables `INT_SOFTWARE_USER` when `prv == PRV_U && status.uie`).
+3. Implemented `uret` (`0x00200073`) in `decoder.isa`, restoring `ustatus.uie = ustatus.upie`, `ustatus.upie = 1`, jumping to `uepc`, and notifying `UliNetwork::notifyHandlerExit()`.
+4. Handled `INT_SOFTWARE_USER` in `RiscvFault::invoke()` (`faults.cc`) in SE mode: notifies `UliNetwork::notifyInterruptTaken()` first, saves `upie = uie`, clears `uie = 0`, writes `uepc`/`ucause`/`utval`, and redirects PC to `utvec`.
+5. Enabled SE-mode interrupt checking in `BaseCPU::checkInterrupts()`, `o3::Commit::commit()`, and `o3::Fetch::tick()`.
+
+### 3.2 Custom ULI Hardware Unit CSRs & Cycle-Accurate Mesh (`UliNetwork`)
+
+Five U-mode CSRs interface each core directly to its per-core ULI hardware unit:
+- `0x800` (`uli_send_req`, W): Injects a single-word steal request (`dst_core = val[15:0]`, `payload = val[63:16]`) onto VC0.
+- `0x801` (`uli_recv_resp`, R): Polls and pops the 1-entry response buffer (`bit 0 = valid`, `bit 1 = NACK`, `bits 23:8 = src_core`, `bits 63:24 = payload`).
+- `0x802` (`uli_recv_req`, R): Reads and pops the 1-entry request buffer (`bit 0 = valid`, `bits 23:8 = src_core`, `bits 63:24 = payload`) and clears `INT_SOFTWARE_USER`.
+- `0x803` (`uli_send_resp`, W): Injects a single-word ACK response (`dst_core = val[15:0]`, `payload = val[63:16]`) onto VC1.
+- `0x804` (`uli_core_id`, R): Returns the core's hardware tile ID (`tc->cpuId()`).
+
+`UliNetwork` models an `R × C` XY-routed 2D mesh using the physical `router_ids` placement from Figure 1, 2 virtual channels (`VC0 = req`, `VC1 = resp`) for deadlock freedom, 1-cycle channel latency, 1-cycle router latency, and per-link-per-VC contention queues (`linkFreeCycle`). If a request arrives when the target's `ustatus.uie == 0`, `inHandler == true`, or `reqBufValid == true`, the target's ULI hardware unit immediately replies with a single-word hardware NACK over VC1 without interrupting the core. Furthermore, if software clears `ustatus.uie` (`csrci ustatus, 1`) while an unaccepted request sits in `reqBufValid`, `UliNetwork::notifyUieDisabled()` flushes the buffer and returns a NACK, guaranteeing deadlock-free request/response pairing.
+
+---
+
+## 4. Tiny Core Cycle Breakdown & Upstream gem5 v26 Fixes
+
+### 4.1 Six-Bucket Tiny Core Breakdown (`src/cpu/simple/timing.{hh,cc}`)
+
+To reproduce Figure 7 faithfully without approximations, `TimingSimpleCPU` tracks the exact cycle cause of every cycle (`execBreakdown`):
+1. `instFetchCycles` — waiting on I-cache fetch (`IcacheWaitResponse` / `IcacheWaitRetry`)
+2. `dataLoadCycles` — waiting on D-cache regular load
+3. `dataStoreCycles` — waiting on D-cache regular store
+4. `atomicCycles` — waiting on AMO or LL/SC
+5. `flushCycles` — waiting on `hcc.flush.all` / `hcc.inval.all`
+6. `otherCycles` — compute and non-stalled cycles
+
+By construction, the six buckets sum to `baseStats.numCycles` with zero error.
+
+### 4.2 Upstream gem5 v26 Fixes Included in This Branch
+
+During bring-up on macOS ARM64 and 64/256-core RV64GC SE mode, we fixed four genuine upstream gem5 v26 issues:
+1. **`src/sim/process.cc` (`CLONE_*` on macOS)**: Upstream fell back to `#define CLONE_VM 0` when `<sched.h>` omitted Linux constants, silently turning every `pthread_create()` on macOS into a private-memory fork. Fixed to use standard Linux bitmasks (`0x100`, `0x400`, `0x10000`, `0x4000`).
+2. **`src/sim/process.cc` & `src/arch/riscv/process.cc` (`useForClone` guard)**: Upstream `Process::initState()` and `RiscvProcess64::initState()` omitted `if (!useForClone)`, re-writing the entire multi-megabyte ELF/BSS image through `RubySystem::functionalWrite()` on every `pthread_create()` (63× on 64 cores, 255× on 256 cores) before immediately discarding the child page table. Guarding with `if (!useForClone)` sped up 64-core wall-clock simulation time by ~10× and eliminated 530 MB–2.1 GB of leaked guest RAM.
+3. **`src/mem/ruby/network/garnet/GarnetNetwork.hh` & `flit.cc`**: Implemented 1-arg `GarnetNetwork::functionalRead(Packet *pkt)` dispatching non-partial-read protocol messages to `msg->functionalRead(pkt)` when `mask.getBlockSize() == 0`.
+4. **CHI apples-to-apples NoC sizing (`configs/hcc_dts/big_tiny_mesh.py`)**: Configured `CHI` `data_channel_size = 64` (1 CHI `DAT` message per cache line) with Garnet 3.0 `ni_flit_size = 16` (5 flits per 72B data packet), matching `HCC_Two_Level` flit serialization on the identical 16B mesh.
+
+---
+
+## 5. Work-Stealing Runtimes and Benchmark Suite (`tests/hcc_dts/`)
+
+- **Work-Stealing Runtime (`tests/hcc_dts/runtime/ws_runtime.hpp`)**:
+  - `WS_MODE=0` (`*_mesi`): Figure 3(a) hardware-coherent work-stealing runtime (TTAS per-deque locks, coherent shared flags, zero cache-management ops) used for `o3x4`, `o3x8`, `o3x8_chi`, `bt_mesi`, and `bt_chi`.
+  - `WS_MODE=1` (`*_hcc`): Figure 3(b) software-coherent HCC work-stealing runtime (`hcc.inval.all` on lock acquire / steal / join; `hcc.flush.all` on lock release / task completion / join).
+  - `WS_MODE=2` (`*_dts`): Figure 3(c) Direct Task Stealing runtime with naked RV64GC ULI trap trampoline (`hcc_uli_trap_entry`), lock-free local `spawn()`/`deq()` guarded only by `uli_disable()`/`uli_enable()`, lazy `has_stolen_child` tracking so un-stolen subtrees avoid AMOs and cache ops completely, and automatic ULI disable (`csrci ustatus, 16`) when a steal empties a deque so idle cores reply via zero-trap hardware NACKs.
+  - `WS_MODE=3` (`*_serial`): Zero-overhead single-thread serial baseline for `serial_io` and `o3x1`.
+  - ROI delineation via RISC-V `m5_reset_stats` (`0x40` pseudo-op) and `m5_dump_stats` (`0x41` pseudo-op) excluding thread pool creation and graph/matrix initialization.
+- **Benchmarks**:
+  - All 5 Cilk-5 benchmarks (`tests/hcc_dts/benchmarks/cilk5_benchmarks.cpp`): `cs` (cilksort), `lu` (blocked LU), `mm` (recursive matrix multiply), `mt` (recursive matrix transpose), `nq` (N-Queens).
+  - All 8 Ligra graph benchmarks (`tests/hcc_dts/benchmarks/ligra_benchmarks.cpp`) on a deterministic RMAT CSR generator: `bc` (Betweenness Centrality), `bf` (Bellman-Ford), `bfs` (BFS), `bfsbv` (BFS-BitVector), `cc` (Connected Components), `mis` (deterministic Maximal Independent Set), `radii` (Graph Radii), `tc` (Triangle Counting).

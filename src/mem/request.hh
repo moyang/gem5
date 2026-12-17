@@ -266,6 +266,8 @@ class Request : public Extensible<Request>
         /** TLBI_EXT_SYNC_COMP seems to be the largest value
             of FlagsType, so HAS_NO_ADDR's value is that << 4 */
         HAS_NO_ADDR                = 0x0008000000000000,
+        /** The request applies to the whole L1 data cache (HCC inv/flush) */
+        WHOLE_CACHE                = 0x0010000000000000,
         // clang-format on
     };
     static const FlagsType STORE_NO_DATA = CACHE_BLOCK_ZERO |
@@ -1217,6 +1219,7 @@ class Request : public Extensible<Request>
     bool isCacheClean() const { return _flags.isSet(CLEAN); }
     bool isCacheInvalidate() const { return _flags.isSet(INVALIDATE); }
     bool isCacheMaintenance() const { return _flags.isSet(CLEAN|INVALIDATE); }
+    bool isWholeCache() const { return _flags.isSet(WHOLE_CACHE); }
     /** @} */
 
     void

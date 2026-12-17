@@ -263,6 +263,30 @@ class TimingSimpleCPU : public BaseSimpleCPU
 
     Cycles previousCycle;
 
+    enum ExecBreakdownBucket
+    {
+        EXEC_OTHERS = 0,
+        EXEC_IFETCH,
+        EXEC_LOAD,
+        EXEC_STORE,
+        EXEC_ATOMIC,
+        EXEC_FLUSH
+    };
+    ExecBreakdownBucket currentExecBucket = EXEC_OTHERS;
+
+    struct ExecBreakdownStats : public statistics::Group
+    {
+        ExecBreakdownStats(statistics::Group *parent);
+        statistics::Scalar instFetchCycles;
+        statistics::Scalar dataLoadCycles;
+        statistics::Scalar dataStoreCycles;
+        statistics::Scalar atomicCycles;
+        statistics::Scalar flushCycles;
+        statistics::Scalar otherCycles;
+    } execBreakdownStats;
+
+    static ExecBreakdownBucket classifyDcachePkt(const PacketPtr pkt);
+
   protected:
 
      /** Return a reference to the data port. */

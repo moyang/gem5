@@ -83,6 +83,7 @@ enum ExceptionCode : uint64_t
     STORE_GUEST_PAGE = 23,// H-extension
     AMO_GUEST_PAGE = 23,  // H-extension
 
+    INT_SOFTWARE_USER = 0,
     INT_SOFTWARE_SUPER = 1,
     INT_SOFTWARE_VIRTUAL_SUPER = 2, // H-extension
     INT_SOFTWARE_MACHINE = 3,

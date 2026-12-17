@@ -294,7 +294,7 @@ class BaseCPU : public ClockedObject
     bool
     checkInterrupts(ThreadID tid) const
     {
-        return FullSystem && interrupts[tid]->checkInterrupts();
+        return !interrupts.empty() && interrupts[tid]->checkInterrupts();
     }
 
   protected:

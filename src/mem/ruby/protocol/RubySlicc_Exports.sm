@@ -203,6 +203,7 @@ enumeration(RubyRequestType, desc="...", default="RubyRequestType_NULL") {
   hasNoAddr,          desc="Request for timing purposes in VIPERSequencer hitCallback and processReadCallback but reads no address";
   Stash_Unique,       desc="Stash Only request type";
   Stash_Shared,       desc="Stash Only request type";
+  HCC_INV_ALL,        desc="HCC whole-L1D clean cache invalidation";
 }
 
 bool isWriteRequest(RubyRequestType type);

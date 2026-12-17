@@ -1,0 +1,124 @@
+/*
+ * Heterogeneous Cache Coherence (HCC) Two-Level Protocol Messages
+ *
+ * Supports integrating MESI (hardware-based coherence on big cores) with
+ * software-centric coherence protocols (DeNovoSync, GPU-WT, GPU-WB on tiny
+ * cores) through a shared Spandex-like banked L2 cache.
+ *
+ * Based on gem5 MESI_Two_Level-msg.sm and ISCA 2020 paper:
+ *   Moyang Wang, Tuan Ta, Lin Cheng, Christopher Batten,
+ *   "Efficiently Supporting Dynamic Task Parallelism on Heterogeneous
+ *    Cache-Coherent Systems", ISCA 2020.
+ */
+
+// CoherenceRequestType
+enumeration(CoherenceRequestType, desc="...") {
+  // Standard MESI requests (big cores / homogeneous MESI)
+  GETX,      desc="Get eXclusive (MESI)";
+  UPGRADE,   desc="UPGRADE to exclusive (MESI)";
+  GETS,      desc="Get Shared (MESI)";
+  GET_INSTR, desc="Get Instruction (MESI)";
+  INV,       desc="INValidate / Recall";
+  PUTX,      desc="Replacement writeback (MESI)";
+
+  WB_ACK,    desc="Writeback ack";
+
+  DMA_READ,  desc="DMA Read";
+  DMA_WRITE, desc="DMA Write";
+
+  FLUSH,      desc="Flush request";
+  FLUSH_NP,   desc="Flush request (not present in L1)";
+  FLUSH_DATA, desc="Get data for flush request";
+
+  // DeNovoSync requests (reader-initiated inv, owner write-back)
+  DNV_GETS,  desc="DeNovo clean read (not tracked in L2 sharer list)";
+  DNV_GETX,  desc="DeNovo ownership write/AMO request";
+  DNV_PUTX,  desc="DeNovo dirty owner replacement writeback";
+
+  // GPU-WT / GPU-WB requests (reader-initiated inv, no-owner, word-granular)
+  HCC_READ,  desc="Software-coherent read (no L2 sharer tracking)";
+  HCC_WT,    desc="GPU-WT word-granular write-through";
+  HCC_WB,    desc="GPU-WB word-granular dirty write-back";
+  HCC_AMO,   desc="GPU-WT/GPU-WB remote atomic operation at L2";
+  HCC_LL,    desc="GPU-WT/GPU-WB remote load-linked at L2";
+  HCC_SC,    desc="GPU-WT/GPU-WB remote store-conditional at L2";
+}
+
+// CoherenceResponseType
+enumeration(CoherenceResponseType, desc="...") {
+  MEMORY_ACK,        desc="Ack from memory controller";
+  DATA,              desc="Data block for L1 cache in S/M state";
+  DATA_EXCLUSIVE,    desc="Data block for L1 cache in M/E state";
+  MEMORY_DATA,       desc="Data block from / to main memory";
+  ACK,               desc="Generic invalidate ack";
+  WB_ACK,            desc="Writeback / write-through ack";
+  UNBLOCK,           desc="Unblock";
+  EXCLUSIVE_UNBLOCK, desc="Exclusive unblock";
+  INV,               desc="Invalidate from directory";
+
+  FLUSH_ACK,         desc="Flush ack";
+
+  // HCC responses (no unblock required)
+  HCC_DATA,          desc="Clean data response for software-coherent L1";
+  HCC_AMO_ACK,       desc="Remote AMO response carrying old value from L2";
+  HCC_LL_DATA,       desc="Remote LL response carrying data from L2";
+  HCC_SC_SUCCESS,    desc="Remote SC succeeded at L2";
+  HCC_SC_FAIL,       desc="Remote SC failed at L2";
+}
+
+// RequestMsg
+structure(RequestMsg, desc="...", interface="Message") {
+  Addr addr,                   desc="Physical address for this request";
+  CoherenceRequestType Type,   desc="Type of request";
+  RubyAccessMode AccessMode,   desc="user/supervisor access type";
+  MachineID Requestor,         desc="What component requests";
+  NetDest Destination,         desc="What components receive the request";
+  MessageSizeType MessageSize, desc="size category of the message";
+  DataBlock DataBlk,           desc="Data for the cache line (PUTX/HCC_WT/HCC_WB/HCC_SC)";
+  WriteMask writeMask,         desc="Byte write mask / atomic functor for HCC word-granular ops";
+  int Len;
+  bool Dirty, default="false", desc="Dirty bit";
+  PrefetchBit Prefetch,        desc="Is this a prefetch request";
+
+  bool functionalRead(Packet *pkt) {
+    if (Type == CoherenceRequestType:PUTX ||
+        Type == CoherenceRequestType:DNV_PUTX) {
+      return testAndRead(addr, DataBlk, pkt);
+    } else if (Type == CoherenceRequestType:HCC_WB ||
+               Type == CoherenceRequestType:HCC_WT) {
+      return testAndReadMask(addr, DataBlk, writeMask, pkt);
+    }
+    return false;
+  }
+
+  bool functionalWrite(Packet *pkt) {
+    return testAndWrite(addr, DataBlk, pkt);
+  }
+}
+
+// ResponseMsg
+structure(ResponseMsg, desc="...", interface="Message") {
+  Addr addr,                   desc="Physical address for this request";
+  CoherenceResponseType Type,  desc="Type of response";
+  MachineID Sender,            desc="What component sent the data";
+  NetDest Destination,         desc="Node to whom the data is sent";
+  DataBlock DataBlk,           desc="Data for the cache line";
+  bool Dirty, default="false", desc="Dirty bit";
+  int AckCount, default="0",   desc="number of acks in this message";
+  MessageSizeType MessageSize, desc="size category of the message";
+
+  bool functionalRead(Packet *pkt) {
+    if (Type == CoherenceResponseType:DATA ||
+        Type == CoherenceResponseType:DATA_EXCLUSIVE ||
+        Type == CoherenceResponseType:MEMORY_DATA ||
+        Type == CoherenceResponseType:HCC_DATA ||
+        Type == CoherenceResponseType:HCC_LL_DATA) {
+      return testAndRead(addr, DataBlk, pkt);
+    }
+    return false;
+  }
+
+  bool functionalWrite(Packet *pkt) {
+    return testAndWrite(addr, DataBlk, pkt);
+  }
+}

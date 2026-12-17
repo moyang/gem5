@@ -129,6 +129,12 @@ bool
 flit::functionalRead(Packet *pkt, WriteMask &mask)
 {
     Message *msg = m_msg_ptr.get();
+    if (!msg) {
+        return false;
+    }
+    if (mask.getBlockSize() == 0) {
+        return msg->functionalRead(pkt);
+    }
     return msg->functionalRead(pkt, mask);
 }
 
