@@ -268,6 +268,8 @@ class Request : public Extensible<Request>
         HAS_NO_ADDR                = 0x0008000000000000,
         /** The request applies to the whole L1 data cache (HCC inv/flush) */
         WHOLE_CACHE                = 0x0010000000000000,
+        /** Epoch/region-selective HCC cache maintenance (Sluice) */
+        EPOCH_SELECTIVE            = 0x0020000000000000,
         // clang-format on
     };
     static const FlagsType STORE_NO_DATA = CACHE_BLOCK_ZERO |
@@ -1220,6 +1222,7 @@ class Request : public Extensible<Request>
     bool isCacheInvalidate() const { return _flags.isSet(INVALIDATE); }
     bool isCacheMaintenance() const { return _flags.isSet(CLEAN|INVALIDATE); }
     bool isWholeCache() const { return _flags.isSet(WHOLE_CACHE); }
+    bool isEpochSelective() const { return _flags.isSet(EPOCH_SELECTIVE); }
     /** @} */
 
     void

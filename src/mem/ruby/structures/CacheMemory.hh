@@ -115,9 +115,11 @@ class CacheMemory : public SimObject
     // Mainly used for debug purposes
     void flushEntries();
 
-    // Invalidate (deallocate) all clean software-coherent entries
+    // Invalidate (deallocate) clean software-coherent entries
     // (AccessPermission_Maybe_Stale) and return the number invalidated.
     int invalidateCleanEntries();
+    int invalidateCleanEntriesByMask(int epoch_mask);
+    int countCleanEntries() const;
 
     // Returns with the physical address of the conflicting cache line
     Addr cacheProbe(Addr address) const;

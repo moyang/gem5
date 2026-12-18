@@ -213,14 +213,40 @@ CacheMemory::getAddressAtIdx(int idx) const
 int
 CacheMemory::invalidateCleanEntries()
 {
+    return invalidateCleanEntriesByMask(0xFFFF);
+}
+
+int
+CacheMemory::invalidateCleanEntriesByMask(int epoch_mask)
+{
+    int count = 0;
+    const uint32_t umask = static_cast<uint32_t>(epoch_mask) & 0xFFFFu;
+    for (int set = 0; set < m_cache_num_sets; ++set) {
+        for (int way = 0; way < m_cache_assoc; ++way) {
+            AbstractCacheEntry *entry = m_cache[set][way];
+            if (entry != nullptr &&
+                entry->m_Permission == AccessPermission_Maybe_Stale) {
+                uint32_t bit = 1u << (entry->m_hccEpoch & 0xFu);
+                if ((umask & bit) != 0) {
+                    Addr addr = entry->m_Address;
+                    deallocate(addr);
+                    ++count;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+int
+CacheMemory::countCleanEntries() const
+{
     int count = 0;
     for (int set = 0; set < m_cache_num_sets; ++set) {
         for (int way = 0; way < m_cache_assoc; ++way) {
             AbstractCacheEntry *entry = m_cache[set][way];
             if (entry != nullptr &&
                 entry->m_Permission == AccessPermission_Maybe_Stale) {
-                Addr addr = entry->m_Address;
-                deallocate(addr);
                 ++count;
             }
         }

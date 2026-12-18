@@ -198,8 +198,17 @@ class Sequencer : public RubyPort
     void invL1();
     void hccInvAllCallback(int invalidated_lines);
     void hccFlushLineCallback();
-    void hccFlushL1();
+    void hccFlushL1(uint32_t epoch_mask = 0xFFFFu);
     void hccCompleteSync();
+    int getHccPendingInvMask() const { return static_cast<int>(m_hcc_pending_inv_mask); }
+
+    // Sluice Epoch-Scoped Selective HCC CSR handlers & global per-CPU registry
+    static Sequencer* getHccSequencer(int cpu_id);
+    void setHccEpochCsr(uint64_t val);
+    uint64_t getHccEpochCsr() const;
+    void setHccPersistBase(uint64_t val);
+    void setHccPersistLimit(uint64_t val);
+    bool isInHccPersistRegion(Addr vaddr) const;
 
     RequestStatus makeRequest(PacketPtr pkt) override;
     virtual bool empty() const;
@@ -317,12 +326,22 @@ class Sequencer : public RubyPort
 
     PacketPtr m_cache_inv_pkt;
 
-    // Heterogeneous Cache Coherence (HCC) state
+    // Heterogeneous Cache Coherence (HCC) & Sluice Epoch-Scoped state
     int m_hcc_coherence_mode;
     PacketPtr m_hcc_sync_pkt;
     int m_num_pending_hcc_flushes;
     Cycles m_hcc_sync_start;
     bool m_hcc_sync_is_flush;
+    uint8_t m_hcc_active_epoch;
+    uint32_t m_hcc_epoch_mask;
+    uint32_t m_hcc_pending_inv_mask;
+    struct HccPersistRegion
+    {
+        Addr base = 0;
+        Addr limit = 0;
+        bool valid = false;
+    };
+    HccPersistRegion m_hcc_persist_regions[4];
     EventFunctionWrapper hccSyncNoopEvent;
 
     struct HccStats : public statistics::Group
@@ -330,9 +349,13 @@ class Sequencer : public RubyPort
         HccStats(statistics::Group *parent);
         statistics::Scalar invOps;
         statistics::Scalar invLines;
+        statistics::Scalar invPreservedLines;
         statistics::Scalar flushOps;
         statistics::Scalar flushLines;
+        statistics::Scalar flushSkippedLines;
         statistics::Scalar flushCycles;
+        statistics::Scalar epochPersistentFills;
+        statistics::Scalar epochMutableFills;
     } hccStats;
 
     CacheMemory* m_dataCache_ptr;

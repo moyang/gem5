@@ -973,9 +973,9 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
     }
   }
 
-  // ---- Whole-L1D HCC Actions ----
-  action(hcc_do_inv_all, "hinv", desc="Invalidate all clean lines in L1D") {
-    int inv_cnt := L1Dcache.invalidateCleanEntries();
+  // ---- Whole-L1D / Epoch-Scoped HCC Actions ----
+  action(hcc_do_inv_all, "hinv", desc="Invalidate clean lines matching HCC epoch mask") {
+    int inv_cnt := L1Dcache.invalidateCleanEntriesByMask(sequencer.getHccPendingInvMask());
     sequencer.hccInvAllCallback(inv_cnt);
   }
 

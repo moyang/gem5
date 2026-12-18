@@ -169,6 +169,7 @@ structure (Sequencer, external = "yes") {
   void invL1Callback();
   void hccInvAllCallback(int);
   void hccFlushLineCallback();
+  int getHccPendingInvMask();
 
   void recordRequestType(SequencerRequestType);
   bool checkResourceAvailable(CacheResourceType, Addr);
@@ -248,6 +249,7 @@ structure (CacheMemory, external = "yes") {
   int getNumBlocks();
   Addr getAddressAtIdx(int);
   int invalidateCleanEntries();
+  int invalidateCleanEntriesByMask(int);
 
   void profileDemandHit();
   void profileDemandMiss();
