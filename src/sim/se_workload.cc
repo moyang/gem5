@@ -83,6 +83,13 @@ SEWorkload::deallocPhysPage(Addr paddr, int pool_id)
     memPools.deallocPhysPages(paddr, 1, pool_id);
 }
 
+void
+SEWorkload::deallocPhysPageAuto(Addr paddr)
+{
+    int pid = memPools.findPoolForAddr(paddr);
+    memPools.deallocPhysPages(paddr, 1, pid);
+}
+
 Addr
 SEWorkload::memSize(int pool_id) const
 {

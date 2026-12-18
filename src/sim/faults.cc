@@ -98,7 +98,7 @@ GenericPageTableFault::invoke(ThreadContext *tc, const StaticInstPtr &inst)
     bool handled = false;
     if (!FullSystem) {
         Process *p = tc->getProcessPtr();
-        handled = p->fixupFault(vaddr);
+        handled = p->fixupFault(vaddr, tc->cpuId());
     }
     panic_if(!handled &&
             !tc->getSystemPtr()->trapToGdb(GDBSignal::SEGV, tc->contextId()),

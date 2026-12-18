@@ -118,7 +118,7 @@ class Process : public SimObject
     // align to page boundaries, it will be expanded in either direction until
     // it does. This function will therefore set up *at least* the range
     // requested, and may configure more if necessary.
-    void allocateMem(Addr vaddr, int64_t size, bool clobber=false);
+    void allocateMem(Addr vaddr, int64_t size, bool clobber=false, int pool_id=0);
 
     /**
      * Unmap the given virtual address range and deallocate any physical
@@ -128,7 +128,7 @@ class Process : public SimObject
 
     /// Attempt to fix up a fault at vaddr by allocating a page on the stack.
     /// @return Whether the fault has been fixed.
-    bool fixupFault(Addr vaddr);
+    bool fixupFault(Addr vaddr, int cpu_id=-1);
 
     // After getting registered with system object, tell process which
     // system-wide context id it is assigned.

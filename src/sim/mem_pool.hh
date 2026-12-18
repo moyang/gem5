@@ -101,6 +101,12 @@ class MemPools : public Serializable
     /// allocPhysPages later on.
     void deallocPhysPages(Addr page_addr, int npages, int pool_id=0);
 
+    /// Number of configured physical memory pools (1 = monolithic, >1 = NUMA)
+    int numPools() const { return static_cast<int>(pools.size()); }
+
+    /// Find which pool owns a given physical address (fallback 0)
+    int findPoolForAddr(Addr page_addr) const;
+
     /** Amount of physical memory that exists in a pool. */
     Addr memSize(int pool_id=0) const;
 

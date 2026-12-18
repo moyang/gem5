@@ -319,7 +319,7 @@ Process::drain()
 }
 
 void
-Process::allocateMem(Addr vaddr, int64_t size, bool clobber)
+Process::allocateMem(Addr vaddr, int64_t size, bool clobber, int pool_id)
 {
     const auto page_size = pTable->pageSize();
 
@@ -341,7 +341,10 @@ Process::allocateMem(Addr vaddr, int64_t size, bool clobber)
     }
 
     const int npages = divCeil(size, page_size);
-    const Addr paddr = seWorkload->allocPhysPages(npages);
+    if (pool_id < 0 || pool_id >= seWorkload->numMemPools()) {
+        pool_id = 0;
+    }
+    const Addr paddr = seWorkload->allocPhysPages(npages, pool_id);
     const Addr pages_size = npages * page_size;
     pTable->map(page_addr, paddr, pages_size,
                 clobber ? EmulationPageTable::Clobber :
@@ -381,7 +384,7 @@ Process::deallocateMem(Addr vaddr, int64_t size)
             pTable->unmap(page_vaddr, page_size);
 
             // Deallocate the physical page.
-            seWorkload->deallocPhysPage(page_paddr);
+            seWorkload->deallocPhysPageAuto(page_paddr);
         }
     }
 }
@@ -406,9 +409,9 @@ Process::replicatePage(Addr vaddr, Addr new_paddr, ThreadContext *old_tc,
 }
 
 bool
-Process::fixupFault(Addr vaddr)
+Process::fixupFault(Addr vaddr, int cpu_id)
 {
-    return memState->fixupFault(vaddr);
+    return memState->fixupFault(vaddr, cpu_id);
 }
 
 void

@@ -28,12 +28,14 @@
 
 #include "sim/mem_state.hh"
 
+#include <algorithm>
 #include <cassert>
 
 #include "arch/generic/mmu.hh"
 #include "debug/Vma.hh"
 #include "mem/se_translating_port_proxy.hh"
 #include "sim/process.hh"
+#include "sim/se_workload.hh"
 #include "sim/syscall_debug_macros.hh"
 #include "sim/system.hh"
 #include "sim/vma.hh"
@@ -83,7 +85,7 @@ MemState::isUnmapped(Addr start_addr, Addr length)
 {
     Addr end_addr = start_addr + length;
     const AddrRange range(start_addr, end_addr);
-    for (const auto &vma : _vmaList) {
+    for (auto &vma : _vmaList) {
         if (vma.intersects(range))
             return false;
     }
@@ -384,16 +386,27 @@ MemState::remapRegion(Addr start_addr, Addr new_start_addr, Addr length)
 }
 
 bool
-MemState::fixupFault(Addr vaddr)
+MemState::fixupFault(Addr vaddr, int cpu_id)
 {
     /**
      * Check if we are accessing a mapped virtual address. If so then we
      * just haven't allocated it a physical page yet and can do so here.
      */
-    for (const auto &vma : _vmaList) {
+    for (auto &vma : _vmaList) {
         if (vma.contains(vaddr)) {
             Addr vpage_start = roundDown(vaddr, _pageBytes);
-            _ownerProcess->allocateMem(vpage_start, _pageBytes);
+            int pool_id = 0;
+            // Route anonymous mmap VMAs (e.g., per-worker PrivateWorkerArena) to the faulting
+            // core's chiplet-local L2/HBM4E pool (Pools 1..C), while keeping brk "heap" and
+            // ELF file/BSS mappings in globally 64B-interleaved Pool 0!
+            if (!vma.hasHostBuf() && vma.getName() != "heap" && cpu_id >= 0 &&
+                _ownerProcess->seWorkload->numMemPools() > 1) {
+                int num_chips = _ownerProcess->seWorkload->numMemPools() - 1;
+                int total_cpus = static_cast<int>(_ownerProcess->system->threads.size());
+                int per_chip = std::max(1, total_cpus / num_chips);
+                pool_id = 1 + std::min(num_chips - 1, cpu_id / per_chip);
+            }
+            _ownerProcess->allocateMem(vpage_start, _pageBytes, false, pool_id);
 
             /**
              * We are assuming that fresh pages are zero-filled, so there is

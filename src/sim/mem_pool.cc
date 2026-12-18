@@ -171,6 +171,18 @@ MemPools::deallocPhysPages(Addr page_addr, int npages, int pool_id)
     pools[pool_id].deallocate(page_addr, npages);
 }
 
+int
+MemPools::findPoolForAddr(Addr page_addr) const
+{
+    for (int i = 0; i < static_cast<int>(pools.size()); ++i) {
+        Addr base = pools[i].startAddr();
+        if (page_addr >= base && page_addr < base + pools[i].totalBytes()) {
+            return i;
+        }
+    }
+    return 0;
+}
+
 Addr
 MemPools::memSize(int pool_id) const
 {
