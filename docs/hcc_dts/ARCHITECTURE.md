@@ -196,3 +196,32 @@ To overcome the whole-cache flush cliff on realistic 16–32 KB Tiny L1Ds runnin
    - `hcc.inval.all` (`0x010`) and `hcc.flush.all` (`0x011`) retain full `0xFFFF` masks for backward compatibility and ISCA'20 whole-cache ablations.
 4. **Decoupled `bt_mesi_vdts`, `bt_chi_vdts`, `bt_hcc_edts_gwb` & Configurable Tiny L1D (`configs/hcc_dts/big_tiny_mesh.py`)**:
    - Exposes `--tiny-l1d-size {4kB,16kB,32kB,64kB}` and `--tiny-l1d-assoc` (auto: 2-way at 4 KB, 4-way at $\ge 16$ KB) uniformly across `HCC_Two_Level` and `CHI`, plus `bt_mesi_vdts`, `bt_chi_vdts`, and `bt_hcc_edts_gwb`.
+
+---
+
+## 6. `Sluice v2` Multi-Class Epochs & 2030+ Advanced Packaging (`Vera-Rubin / Feynman`-Class)
+
+To eliminate private-stack self-eviction, output-buffer RFO traffic, and cross-chiplet remote-L2 writeback bottlenecks on 2030+ multi-chiplet HBM4E/CoWoS-L superchips, this branch adds four hardware extensions (`--config bt_sluice_v2`) and a symmetric 2030+ packaging/memory framework:
+
+1. **8-Slot Multi-Class VA Region Table (`src/mem/ruby/system/Sequencer.{hh,cc}`)**:
+   - Expands the per-Tiny-core VA region table from 4 → **8 entries** (`NUM_HCC_REGION_SLOTS = 8`, 100 B/core) encoding per-slot `target_epoch` (`0..7` in `CSR_HCC_RLIMIT[5:3]`) and `allow_write` (`CSR_HCC_RBASE[3]`, hardware-forced `false` when `target_epoch == 0`):
+     - **Epoch `0` (Shared Read-Only):** Immutable serving tables (weights, KV pools, DFAs, HNSW/KG graphs). Clean loads only; stores promote out of Epoch 0.
+     - **Epoch `1` (Core-Private Mutable):** Non-escaping per-worker `PrivateWorkerArena` (`TaskDeque`, `ThreadRng`, 4 KB local scratchpad). Matched on both loads and stores; skipped by task-steal CMOs (`mask = 0xFFFC`) and drained on OS context switches (`mask = 0xFFFF`).
+     - **Epochs `2..14` (Shared Task/Phase Mutable)** and **Epoch `15` (Sticky Wildcard)**; freshly allocated blocks initialize to distinct sentinel `HCC_EPOCH_UNINIT = 0xFF` so wildcard `15` is never overloaded or demoted on hits or lazy fills.
+     - Local store hits (`gwb_store_hit_local`, `gwb_store_norfo_alloc`) pass `externalHit = false` to `writeUniqueCallback` so cross-epoch dirty stores promote properly to sticky wildcard `15`.
+     - `hcc_epoch[3:0]` clamps writes of `0`/`15` to shared Epoch `2` (never Epoch `1`), `hcc_epoch[34:32]` selects `rsel` so `csrr` reads any of the 8 `hcc_rbase`/`hcc_rlimit` slots on OS context switch, `setHccPersistBase` atomically invalidates the slot until `setHccPersistLimit` commits, and overlapping slots enforce strict Epoch-0 dominance.
+   - Adds `HccStats::epochPrivateFills` and `HccStats::norfoStoreAllocs`.
+2. **Clean-Retaining Selective Flush (`G_M -> G_MFLUSH_KEEP -> C`) & In-Flight Eviction Draining (`src/mem/ruby/protocol/HCC_Two_Level-L1cache.sm`, `--enable-clean-retain`)**:
+   - Strictly gated on selective `hcc.flush.epoch` (`wfid == 1`); whole-cache `hcc.flush.all` (`wfid == 0`) always evicts `G_M -> G_MFLUSH -> I` for OS/context-switch drains.
+   - Tracks in-flight `G_MI` capacity-eviction writeback TBEs (`m_hcc_inflight_evict_wbs`, woken via `trySendRetries()`) so `hcc.flush.{epoch,all}` waits for all evicted dirty lines to receive `WB_Ack` before completing.
+3. **Strict 16-bit Word-Aligned No-RFO Partial-Valid Store Allocation (`G_MP` / `G_MP_FILL` / `G_MP_FILL_ST`) (`src/mem/ruby/protocol/HCC_Two_Level-L1cache.sm`, `--enable-norfo`)**:
+   - Only word-aligned, word-multiple stores (`isWordAlignedStore`: `(addr & 3) == 0 && size >= 4 && (size & 3) == 0`) allocate into `G_MP`; sub-word (`sb`/`sh`/unaligned) store misses fall back to RFO (`G_IM`), and sub-word store hits to unwritten words of `G_MP` trigger lazy fill (`G_MP -> G_MP_FILL_ST -> G_M`), preserving strict 16-bit word-WriteMask soundness.
+   - Partial load hits (`G_Load_PartialHit`) use non-coalescing `readUniqueCallback` to prevent aliased loads to unwritten words from coalescing onto zeroed bytes; lazy load fills (`G_MP_FILL -> G_M`) use `readDirtyFillCallback` to preserve dirty epochs (including sticky wildcard `15`). Zero extra SRAM.
+4. **Hardened `UliNetwork` (`src/dev/riscv/uli_network.{hh,cc}`)**:
+   - Hardware-latched requester provenance (`pendingRespValid`/`pendingRespDst`/`pendingRespAsid`) on `deliverReq` prevents unprivileged `uli.send_resp` from forging targets; `0x804` returns virtual worker ID (`getVirtualWorkerId`).
+   - Supports authentic per-core LRU `vUITT$` simulation (`--vuitt-entries 16|64`, `--vuitt-miss-latency 32`) with `vUittCacheHits`/`vUittCacheMisses` and preemption-NACK self-invalidation, billing 16 B per single-flit vULI packet.
+5. **Die-Aware 2-Tier NUMA L2/HBM4E Bank Coloring & OS First-Touch Allocation (`configs/hcc_dts/big_tiny_mesh.py`, `src/sim/{mem_pool,se_workload,process,mem_state}.{hh,cc}`, `src/arch/riscv/tlb.cc`, `src/sim/faults.cc`, `--l2-numa-chiplets`)**:
+   - Partitions guest physical RAM into `Pool 0` (`[0, 2 GB)`, globally 64 B-interleaved for shared ELF/`.bss`/`brk` `"heap"` and Epoch-0 tables) plus `Pools 1..C` (`512 MB` per chiplet, 64 B-striped strictly across local L2/HBM4E banks for anonymous `mmap` worker arenas via `MemState::fixupFault()`), halving per-range `SimpleMemory` bandwidth when split so aggregate package bandwidth stays identical to Global.
+6. **2028–2030+ Advanced Packaging & Memory Tiers (`--pkg-tier`, `--mem-tier`, `--real-dram-ctrl`)**:
+   - `--pkg-tier {mono, cowosl_8c, ucie_20c, c2c_40c}`: CoWoS-L LSI (`8c`), UCIe 2.0 Organic (`20c`), and coherent NVLink-C2C (`40c`).
+   - `--mem-tier {hbm4e, c2c_hbm4e, lpddr5x, ddr4}`: Fixed-latency `SimpleMemory` presets (`18 ns / 38 ns / 55 ns / 40 ns`) plus `--real-dram-ctrl` for cycle-accurate gem5 `MemCtrl(HBM_2000_4H_1x64 / LPDDR5_6400_1x16_BG_BL32)` validation.

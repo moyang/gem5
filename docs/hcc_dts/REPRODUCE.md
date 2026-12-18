@@ -286,3 +286,49 @@ make -C paper-sc3-benchmarks -j8
 
 All `AgentLoop-9` kernels (`moe`, `spattn`, `spectree`, `xgram`, `inferlet`, `rpcdag`, `hnsw`, `leann`, `graphrag`) print a deterministic 64-bit FNV-1a verification checksum (`checksum=0x...`) that must match bit-for-bit across all coherence and runtime configurations. Inspect `system.ruby.l1_cntrl*.sequencer.hccStats.{invPreservedLines,invLines,epochPersistentFills,epochMutableFills}` in `stats.txt` to observe per-core Epoch-0 preservation.
 
+---
+
+## 9. Running `Sluice v2` & 2030+ CoWoS-L / HBM4E / NVLink-C2C Evaluations
+
+```bash
+# 1. 64-core Monolithic Sluice v2 (Multi-Class Ep0+Ep1, G_M->C, No-RFO G_MP, HBM4E, 16 KB L1D)
+./build/RISCV_HCC/gem5.fast -d m5out/sluice2_mono_graphrag \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_sluice_v2 --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mem-tier hbm4e --mesh-rows 8 --mesh-cols 8 \
+    --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_sluice2_zacas --options "-a graphrag -t 64"
+
+# 2. 64-core 4-Chiplet CoWoS-L (8c LSI) + Die-Aware NUMA L2 Coloring + HBM4E
+./build/RISCV_HCC/gem5.fast -d m5out/sluice2_cowosl_rpcdag \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_sluice_v2 --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mem-tier hbm4e --mesh-rows 8 --mesh-cols 8 \
+    --chiplet-rows 2 --chiplet-cols 2 --pkg-tier cowosl_8c --l2-numa-chiplets \
+    --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_sluice2_zacas --options "-a rpcdag -t 64 -c 4 -p -2"
+
+# 3. 64-core 4-Chiplet Arm CHI + Chase-Lev + Zacas on Identical CoWoS-L + NUMA L2 + HBM4E
+./build/RISCV_HCC/gem5.fast -d m5out/chi_cowosl_rpcdag \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_chi --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mem-tier hbm4e --mesh-rows 8 --mesh-cols 8 \
+    --chiplet-rows 2 --chiplet-cols 2 --pkg-tier cowosl_8c --l2-numa-chiplets \
+    --cmd paper-sc3-benchmarks/bin/ai_chlev_zacas --options "-a rpcdag -t 64 -c 4 -p -2"
+
+# 4. 64-core NVLink-C2C Bridge (40c D2D) + C2C-HBM4E Memory Tier
+./build/RISCV_HCC/gem5.fast -d m5out/sluice2_c2c_moe \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_sluice_v2 --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mem-tier c2c_hbm4e --mesh-rows 8 --mesh-cols 8 \
+    --chiplet-rows 2 --chiplet-cols 2 --pkg-tier c2c_40c --l2-numa-chiplets \
+    --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_sluice2_zacas --options "-a moe -t 64 -c 4 -p -2"
+
+# 5. 256-Core 4-Chiplet CoWoS-L Sluice v2 Scaling (8x32 Mesh, 16 KB L1D, HBM4E)
+./build/RISCV_HCC/gem5.fast -d m5out/sluice2_256c_cowosl_moe \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_sluice_v2 --tiny-cpu timing \
+    --tiny-l1d-size 16kB --mem-tier hbm4e --mesh-rows 8 --mesh-cols 32 \
+    --chiplet-rows 2 --chiplet-cols 2 --pkg-tier cowosl_8c --l2-numa-chiplets \
+    --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_sluice2_zacas --options "-a moe -t 256 -c 4 -p -2"
+```
+
+Inspect `system.ruby.l1_cntrl*.sequencer.hcc.{flushSkippedLines,invPreservedLines,norfoStoreAllocs,epochPrivateFills,epochPersistentFills}` in `stats.txt` to verify Epoch-0 preservation, Epoch-1 flush skipping, and No-RFO `G_MP` store allocations.
+
