@@ -174,3 +174,25 @@ To evaluate Heterogeneous Cache Coherence and Virtualized Direct Task Stealing (
 4. **Symmetric Multi-Chiplet UCIe 2.0 Packages (`configs/hcc_dts/big_tiny_mesh.py`)**:
    - Supports arbitrary $R_c \times C_c$ chiplet grids via `--chiplet-rows`, `--chiplet-cols`, and `--ucie-latency` (default 20 cycles = 10 ns at 2 GHz for UCIe 2.0 die-to-die bridges).
    - Places 1 Big O3 core, $N/C - 1$ Tiny cores, $L2/C$ L2/HN-F banks, and $M/C$ DRAM/SN-F channels symmetrically on each chiplet with contiguous per-chiplet worker IDs, automatically adding `--ucie-latency` to all inter-chiplet Garnet 3.0 and `vULI` bridge links.
+
+---
+
+## 5. `Sluice` Epoch-Scoped Selective Coherence & Decoupled Baselines
+
+To overcome the whole-cache flush cliff on realistic 16–32 KB Tiny L1Ds running bimodal AI & agentic inner-loop workloads, this branch adds lightweight hardware support for **Epoch-Scoped Selective Coherence (`Sluice`)** and decoupled **`MESI+vDTS` / `CHI+vDTS`** baselines:
+
+1. **4-Bit Per-Line `m_hccEpoch` Tag (`src/mem/ruby/slicc_interface/AbstractCacheEntry.hh`, `src/mem/ruby/structures/CacheMemory.{hh,cc}`)**:
+   - Adds a 4-bit region/epoch tag per 64B L1D line (+0.78% of L1D data capacity: 32 B on 4 KB L1D, 128 B on 16 KB L1D, 256 B on 32 KB L1D):
+     - `0`: Persistent/read-only AI serving tables (weights, CFG DFAs, HNSW graphs, KV prefix blocks) — **never invalidated or flushed by task-scoped CMOs**.
+     - `1..14`: Dynamic mutable task/sandbox/DAG epochs.
+     - `15` (`0xF`): Sticky wildcard promoted automatically whenever a dirty line is touched across multiple mutable epochs (never demoted on store hits).
+   - `CacheMemory::invalidateCleanEntriesByMask(int epoch_mask)` selectively deallocates only clean (`AccessPermission_Maybe_Stale`) entries whose epoch bit is set in `epoch_mask`.
+2. **4-Entry PMP-Like VA Persistent-Region Bounds Table & U-Mode CSRs (`src/mem/ruby/system/Sequencer.{hh,cc}`, `src/arch/riscv/regs/misc.hh`, `src/arch/riscv/isa.cc`)**:
+   - `CSR_HCC_EPOCH` (`0x805`): Sets active mutable epoch (`bits[3:0]`) and selective CMO bitmask (`bits[31:16]`, default `0xFFFE`).
+   - `CSR_HCC_RBASE` (`0x806`) / `CSR_HCC_RLIMIT` (`0x807`): Configures up to 4 inward-64B-rounded VA ranges `[base, limit)` (`slot = val[1:0]`). Any true clean L1D fill (`externalHit`) inside a registered persistent range is automatically tagged `m_hccEpoch = 0` with zero inner-loop instructions; stores never retain epoch `0`.
+   - New `HccStats` counters: `invPreservedLines`, `flushSkippedLines`, `epochPersistentFills`, `epochMutableFills` (gated strictly on true `externalHit` L1D misses).
+3. **Selective CMO Instructions (`src/mem/request.hh`, `src/arch/riscv/isa/decoder.isa`, `src/mem/ruby/protocol/HCC_Two_Level-L1cache.sm`)**:
+   - `hcc.inval.epoch` (`FUNCT12 = 0x012`, `0x0121200f`) and `hcc.flush.epoch` (`FUNCT12 = 0x013`, `0x0131200f`) set `Request::EPOCH_SELECTIVE` alongside `WHOLE_CACHE | RELEASE | STRICT_ORDER`.
+   - `hcc.inval.all` (`0x010`) and `hcc.flush.all` (`0x011`) retain full `0xFFFF` masks for backward compatibility and ISCA'20 whole-cache ablations.
+4. **Decoupled `bt_mesi_vdts`, `bt_chi_vdts`, `bt_hcc_edts_gwb` & Configurable Tiny L1D (`configs/hcc_dts/big_tiny_mesh.py`)**:
+   - Exposes `--tiny-l1d-size {4kB,16kB,32kB,64kB}` and `--tiny-l1d-assoc` (auto: 2-way at 4 KB, 4-way at $\ge 16$ KB) uniformly across `HCC_Two_Level` and `CHI`, plus `bt_mesi_vdts`, `bt_chi_vdts`, and `bt_hcc_edts_gwb`.

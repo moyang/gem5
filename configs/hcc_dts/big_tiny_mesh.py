@@ -406,11 +406,12 @@ def build_hcc_ruby(
         zip(cpus, is_big_list, core_router_ids)
     ):
         coherence_mode = 0 if is_big else tiny_mode
-        l1_size = "64kB" if is_big else "4kB"
+        l1_size = "64kB" if is_big else args.tiny_l1d_size
+        l1_assoc = 2 if is_big else args.tiny_l1d_assoc
 
         l1i_cache = RubyCache(
             size=l1_size,
-            assoc=2,
+            assoc=l1_assoc,
             start_index_bit=block_size_bits,
             is_icache=True,
             dataAccessLatency=1,
@@ -418,7 +419,7 @@ def build_hcc_ruby(
         )
         l1d_cache = RubyCache(
             size=l1_size,
-            assoc=2,
+            assoc=l1_assoc,
             start_index_bit=block_size_bits,
             is_icache=False,
             dataAccessLatency=1,
@@ -440,7 +441,7 @@ def build_hcc_ruby(
             ruby_system=ruby_system,
             clk_domain=cpu.clk_domain,
             transitions_per_cycle=16,
-            number_of_TBEs=128,
+            number_of_TBEs=256,
             enable_prefetch=False,
         )
 
@@ -490,7 +491,7 @@ def build_hcc_ruby(
             l2_response_latency=2,
             to_l1_latency=1,
             transitions_per_cycle=32,
-            number_of_TBEs=256,
+            number_of_TBEs=512,
             ruby_system=ruby_system,
         )
         setattr(ruby_system, f"l2_cntrl{i}", l2_cntrl)
@@ -616,17 +617,18 @@ def build_chi_ruby(
     for i, (cpu, is_big, router_id) in enumerate(
         zip(cpus, is_big_list, core_router_ids)
     ):
-        l1_size = "64kB" if is_big else "4kB"
+        l1_size = "64kB" if is_big else args.tiny_l1d_size
+        l1_assoc = 2 if is_big else args.tiny_l1d_assoc
 
         class CustomL1I(RubyCache):
             size = l1_size
-            assoc = 2
+            assoc = l1_assoc
             dataAccessLatency = 1
             tagAccessLatency = 1
 
         class CustomL1D(RubyCache):
             size = l1_size
-            assoc = 2
+            assoc = l1_assoc
             dataAccessLatency = 1
             tagAccessLatency = 1
 
@@ -742,13 +744,16 @@ def main():
             "o3x8",
             "o3x8_chi",
             "bt_mesi",
+            "bt_mesi_vdts",
             "bt_chi",
+            "bt_chi_vdts",
             "bt_hcc_dnv",
             "bt_hcc_gwt",
             "bt_hcc_gwb",
             "bt_hcc_dts_dnv",
             "bt_hcc_dts_gwt",
             "bt_hcc_dts_gwb",
+            "bt_hcc_edts_gwb",
         ],
         help="Target system configuration",
     )
@@ -771,6 +776,17 @@ def main():
         default="timing",
         help="Tiny core microarchitecture ('minor' = 4-stage pipelined, 'timing' = legacy blocking)",
     )
+    parser.add_argument(
+        "--tiny-l1d-size",
+        default="4kB",
+        help="Tiny core L1I/L1D cache size (e.g., 4kB, 16kB, 32kB)",
+    )
+    parser.add_argument(
+        "--tiny-l1d-assoc",
+        type=int,
+        default=0,
+        help="Tiny core L1 associativity (0 = auto: 2 for 4kB, 4 for >=16kB)",
+    )
     parser.add_argument("--chiplet-rows", type=int, default=1)
     parser.add_argument("--chiplet-cols", type=int, default=1)
     parser.add_argument("--ucie-latency", type=int, default=0)
@@ -780,6 +796,8 @@ def main():
     parser.add_argument("--preempt-duration", type=int, default=5000)
 
     args = parser.parse_args()
+    if args.tiny_l1d_assoc <= 0:
+        args.tiny_l1d_assoc = 2 if args.tiny_l1d_size in ("4kB", "4KiB") else 4
 
     (
         num_big,
@@ -813,7 +831,7 @@ def main():
     system.cpu = cpus
 
     # Select coherence protocol
-    is_chi = args.config in ("bt_chi", "o3x8_chi")
+    is_chi = args.config in ("bt_chi", "bt_chi_vdts", "o3x8_chi")
     if is_chi:
         build_chi_ruby(
             system, cpus, is_big_list, core_router_ids, l2_router_ids, args
@@ -825,12 +843,14 @@ def main():
             "o3x4": 0,
             "o3x8": 0,
             "bt_mesi": 0,
+            "bt_mesi_vdts": 0,
             "bt_hcc_dnv": 1,
             "bt_hcc_dts_dnv": 1,
             "bt_hcc_gwt": 2,
             "bt_hcc_dts_gwt": 2,
             "bt_hcc_gwb": 3,
             "bt_hcc_dts_gwb": 3,
+            "bt_hcc_edts_gwb": 3,
         }
         build_hcc_ruby(
             system,

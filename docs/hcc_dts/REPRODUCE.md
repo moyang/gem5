@@ -223,3 +223,66 @@ make -C paper-sc3-benchmarks -j8
     --cmd paper-sc3-benchmarks/bin/cilk5_dts_zacas \
     --options "-a cs -n 10000 -g 64 -t 64"
 ```
+
+---
+
+## 8. Running Sluice Epoch-Scoped Selective Coherence & `AgentLoop-9` AI Inner-Loop Evaluations
+
+The `hcc-vdts-isca2027` branch adds **Sluice** epoch-scoped selective coherence (`--config bt_hcc_edts_gwb`), orthogonal hardware-coherent vDTS baselines (`--config bt_mesi_vdts`, `--config bt_chi_vdts`), and configurable Tiny L1D sizing (`--tiny-l1d-size 4kB|16kB|32kB`) across both `HCC_Two_Level` and `CHI`.
+
+### Build `AgentLoop-9` Benchmarks
+
+```bash
+git clone https://github.com/moyang/paper-sc3-benchmarks.git
+make -C paper-sc3-benchmarks -j8
+# Produces ai_{serial,chlev,wews,vdts,hcc,dts,edts} alongside Cilk-5 and Ligra binaries
+```
+
+### Example 64-Core and 256-Core `AgentLoop-9` Commands (16 KB Tiny L1D)
+
+```bash
+# 1. Arm AMBA 5 CHI + Chase-Lev + Zacas (16 KB Tiny L1D, MinorCPU)
+./build/RISCV_HCC/gem5.fast -d m5out/ai_chi_cl_spectree \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_chi --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 8 \
+    --cmd paper-sc3-benchmarks/bin/ai_chlev --options "-a spectree -t 64"
+
+# 2. Arm AMBA 5 CHI + WEWS Exponential Backoff (-b 8)
+./build/RISCV_HCC/gem5.fast -d m5out/ai_chi_wews_spectree \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_chi --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 8 \
+    --cmd paper-sc3-benchmarks/bin/ai_wews --options "-a spectree -t 64 -b 8"
+
+# 3. Orthogonal 2-Axis Baselines: CHI+vDTS and MESI+vDTS
+./build/RISCV_HCC/gem5.fast -d m5out/ai_chi_vdts_spectree \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_chi_vdts --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 8 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_vdts --options "-a spectree -t 64"
+
+./build/RISCV_HCC/gem5.fast -d m5out/ai_mesi_vdts_spectree \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_mesi_vdts --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 8 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_vdts --options "-a spectree -t 64"
+
+# 4. Sluice Epoch-Scoped Selective Coherence + vDTS (16 KB / 32 KB Tiny L1D)
+./build/RISCV_HCC/gem5.fast -d m5out/ai_sluice_spectree \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_hcc_edts_gwb --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 8 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_edts --options "-a spectree -t 64"
+
+# 5. 4-Chiplet UCIe 2.0 (20c D2D) with Adaptive Chiplet Stealing (K=2: -c 4 -p -2)
+./build/RISCV_HCC/gem5.fast -d m5out/ai_c4_sluice_moe \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_hcc_edts_gwb --tiny-cpu minor \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 8 \
+    --chiplet-rows 2 --chiplet-cols 2 --ucie-latency 20 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_edts --options "-a moe -t 64 -c 4 -p -2"
+
+# 6. 256-Core (8x32 Mesh) Sluice Scaling (TimingSimple Tiny Cores, 16 KB L1D)
+./build/RISCV_HCC/gem5.fast -d m5out/ai_256c_sluice_moe \
+    configs/hcc_dts/big_tiny_mesh.py --config bt_hcc_edts_gwb --tiny-cpu timing \
+    --tiny-l1d-size 16kB --mesh-rows 8 --mesh-cols 32 --vuli-lookup-latency 2 \
+    --cmd paper-sc3-benchmarks/bin/ai_edts --options "-a moe -t 256"
+```
+
+All `AgentLoop-9` kernels (`moe`, `spattn`, `spectree`, `xgram`, `inferlet`, `rpcdag`, `hnsw`, `leann`, `graphrag`) print a deterministic 64-bit FNV-1a verification checksum (`checksum=0x...`) that must match bit-for-bit across all coherence and runtime configurations. Inspect `system.ruby.l1_cntrl*.sequencer.hccStats.{invPreservedLines,invLines,epochPersistentFills,epochMutableFills}` in `stats.txt` to observe per-core Epoch-0 preservation.
+
