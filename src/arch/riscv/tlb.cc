@@ -706,7 +706,7 @@ TLB::translateFunctional(const RequestPtr &req, ThreadContext *tc,
 
         if (!pte && mode != BaseMMU::Execute) {
             // Check if we just need to grow the stack.
-            if (process->fixupFault(vaddr)) {
+            if (process->fixupFault(vaddr, tc->cpuId())) {
                 // If we did, lookup the entry for the new page.
                 pte = process->pTable->lookup(vaddr);
             }

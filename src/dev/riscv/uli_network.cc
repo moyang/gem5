@@ -40,9 +40,11 @@ UliNetwork::UliStats::UliStats(statistics::Group *parent)
       ADD_STAT(bigInterruptLatencyCycles, "Total ULI interrupt latency on big cores (cycles)"),
       ADD_STAT(totalHandlerCycles, "Total cycles spent inside ULI handlers"),
       ADD_STAT(handlersCompleted, "Total ULI handlers completed (uret)"),
-      ADD_STAT(reqBytes, "Total ULI request traffic in bytes (8B single-word)"),
-      ADD_STAT(respBytes, "Total ULI response traffic in bytes (8B single-word)"),
+      ADD_STAT(reqBytes, "Total ULI request traffic in bytes (16B single-flit)"),
+      ADD_STAT(respBytes, "Total ULI response traffic in bytes (16B single-flit)"),
       ADD_STAT(vUittHits, "Total successful ASID-checked vUITT translations"),
+      ADD_STAT(vUittCacheHits, "Per-core LRU vUITT$ hits"),
+      ADD_STAT(vUittCacheMisses, "Per-core LRU vUITT$ misses (L2 refill)"),
       ADD_STAT(vUittPreemptNacks, "Total hardware NACKs due to OS-preempted vUITT entry"),
       ADD_STAT(vUittAsidNacks, "Total hardware NACKs due to ASID/capability mismatch"),
       ADD_STAT(ucieCrossings, "Total ULI messages traversing a UCIe die-to-die bridge")
@@ -61,6 +63,8 @@ UliNetwork::UliNetwork(const Params &p)
       sharedNocExtraCycles(p.shared_noc_extra_cycles),
       preemptIntervalCycles(p.preempt_interval_cycles),
       preemptDurationCycles(p.preempt_duration_cycles),
+      vuittEntries(std::max(0, p.vuitt_entries)),
+      vuittMissLatency(p.vuitt_miss_latency),
       cpus(p.cpus),
       routerIds(p.router_ids),
       units(p.cpus.size()),
@@ -78,6 +82,7 @@ UliNetwork::UliNetwork(const Params &p)
         vuitt[i].asid = 1;
         vuitt[i].physCore = static_cast<int>(i);
         vuitt[i].preemptUntil = Cycles(0);
+        units[i].virtualWorkerId = static_cast<int>(i);
     }
 }
 
@@ -206,13 +211,13 @@ UliNetwork::sendReq(int src_core, uint64_t val)
     su.waitingForResp = true;
 
     stats.reqsSent++;
-    stats.reqBytes += 8;
+    stats.reqBytes += 16;
 
     // Self-steal or out-of-range logical target returns immediate NACK
     if (logical_dst < 0 || logical_dst >= static_cast<int>(vuitt.size()) ||
         logical_dst == src_core) {
         stats.respsNack++;
-        stats.respBytes += 8;
+        stats.respBytes += 16;
         schedule(new EventFunctionWrapper(
             [this, src_core, logical_dst]() {
                 deliverResp(logical_dst, src_core, 1 /* NACK */, 0);
@@ -221,13 +226,33 @@ UliNetwork::sendReq(int src_core, uint64_t val)
         return;
     }
 
+    // Real per-core LRU vUITT$ lookup when vuittEntries > 0
+    Cycles lookup_lat = vuliLookupLatency;
+    if (vuittEntries > 0) {
+        auto &lru = su.vuittLru;
+        auto it = std::find(lru.begin(), lru.end(), logical_dst);
+        if (it != lru.end()) {
+            lru.erase(it);
+            lru.insert(lru.begin(), logical_dst);
+            stats.vUittCacheHits++;
+            lookup_lat = vuliLookupLatency;
+        } else {
+            if (static_cast<int>(lru.size()) >= vuittEntries) {
+                lru.pop_back();
+            }
+            lru.insert(lru.begin(), logical_dst);
+            stats.vUittCacheMisses++;
+            lookup_lat = vuittMissLatency;
+        }
+    }
+
     // 2027 Hardware vUITT translation & ASID/preemption capability check
     const auto &ve = vuitt[logical_dst];
     if (!ve.valid || ve.asid != su.asid) {
         stats.vUittAsidNacks++;
         stats.respsNack++;
-        stats.respBytes += 8;
-        Cycles nack_lat = std::max(Cycles(1), vuliLookupLatency);
+        stats.respBytes += 16;
+        Cycles nack_lat = std::max(Cycles(1), lookup_lat);
         schedule(new EventFunctionWrapper(
             [this, src_core, logical_dst]() {
                 deliverResp(logical_dst, src_core, 1 /* NACK */, 0);
@@ -237,10 +262,16 @@ UliNetwork::sendReq(int src_core, uint64_t val)
     }
 
     if (curCycle() < ve.preemptUntil) {
+        // Self-invalidate stale cached entry in thief's vUITT$
+        auto &lru = su.vuittLru;
+        auto it = std::find(lru.begin(), lru.end(), logical_dst);
+        if (it != lru.end()) {
+            lru.erase(it);
+        }
         stats.vUittPreemptNacks++;
         stats.respsNack++;
-        stats.respBytes += 8;
-        Cycles nack_lat = std::max(Cycles(1), vuliLookupLatency);
+        stats.respBytes += 16;
+        Cycles nack_lat = std::max(Cycles(1), lookup_lat);
         schedule(new EventFunctionWrapper(
             [this, src_core, logical_dst]() {
                 deliverResp(logical_dst, src_core, 1 /* NACK */, 0);
@@ -254,7 +285,7 @@ UliNetwork::sendReq(int src_core, uint64_t val)
 
     int hops = 0;
     Cycles lat = routeMessage(src_core, dst_core, 0 /* VC0 = req */, hops) +
-                 vuliLookupLatency;
+                 lookup_lat;
     schedule(new EventFunctionWrapper(
         [this, src_core, dst_core, payload]() {
             deliverReq(src_core, dst_core, payload);
@@ -277,6 +308,11 @@ UliNetwork::deliverReq(int src, int dst, uint64_t payload)
          curCycle() < vuitt[dst].preemptUntil);
     if (preempted_in_flight) {
         stats.vUittPreemptNacks++;
+        auto &lru = units[src].vuittLru;
+        auto it = std::find(lru.begin(), lru.end(), dst);
+        if (it != lru.end()) {
+            lru.erase(it);
+        }
     } else if (tc && tc->status() == ThreadContext::Active &&
                !du.reqBufValid && !du.inHandler && du.asid == units[src].asid) {
         STATUS status = tc->readMiscRegNoEffect(MISCREG_STATUS);
@@ -289,7 +325,7 @@ UliNetwork::deliverReq(int src, int dst, uint64_t payload)
 
     if (!can_accept) {
         stats.respsNack++;
-        stats.respBytes += 8;
+        stats.respBytes += 16;
         int hops = 0;
         Cycles lat = routeMessage(dst, src, 1 /* VC1 = resp */, hops);
         schedule(new EventFunctionWrapper(
@@ -304,6 +340,10 @@ UliNetwork::deliverReq(int src, int dst, uint64_t payload)
     du.reqBufSrc = static_cast<uint32_t>(src);
     du.reqBufPayload = payload;
     du.reqArrivedTick = curTick();
+    // Latch requester provenance in hardware so uli.send_resp cannot forge targets
+    du.pendingRespValid = true;
+    du.pendingRespDst = src;
+    du.pendingRespAsid = units[src].asid;
 
     cpu->postInterrupt(0, INT_SOFTWARE_USER, 0);
 }
@@ -311,15 +351,23 @@ UliNetwork::deliverReq(int src, int dst, uint64_t payload)
 void
 UliNetwork::sendResp(int src_core, uint64_t val)
 {
-    int dst_core = static_cast<int>(val & 0xFFFFULL);
     uint64_t payload = (val >> 16);
-
-    if (dst_core < 0 || dst_core >= static_cast<int>(units.size())) {
+    if (src_core < 0 || src_core >= static_cast<int>(units.size())) {
         return;
     }
+    auto &su = units[src_core];
+    // Enforce hardware-latched requester provenance (ignore forged software dst_core!)
+    if (!su.pendingRespValid || su.pendingRespDst < 0 ||
+        su.pendingRespDst >= static_cast<int>(units.size()) ||
+        units[su.pendingRespDst].asid != su.pendingRespAsid) {
+        return;
+    }
+    int dst_core = su.pendingRespDst;
+    su.pendingRespValid = false;
+    su.pendingRespDst = -1;
 
     stats.respsAck++;
-    stats.respBytes += 8;
+    stats.respBytes += 16;
     int hops = 0;
     Cycles lat = routeMessage(src_core, dst_core, 1 /* VC1 = resp */, hops);
     schedule(new EventFunctionWrapper(
@@ -327,6 +375,15 @@ UliNetwork::sendResp(int src_core, uint64_t val)
             deliverResp(src_core, dst_core, 0 /* ACK */, payload);
         }, "UliDeliverAck", true),
         clockEdge(lat));
+}
+
+int
+UliNetwork::getVirtualWorkerId(int core_id) const
+{
+    if (core_id >= 0 && core_id < static_cast<int>(units.size())) {
+        return units[core_id].virtualWorkerId;
+    }
+    return core_id;
 }
 
 void

@@ -558,6 +558,9 @@ ISA::readMiscReg(RegIndex idx)
       case MISCREG_HARTID:
         return tc->contextId();
       case MISCREG_ULI_CORE_ID:
+        if (auto *uli = UliNetwork::instance()) {
+            return uli->getVirtualWorkerId(tc->cpuId());
+        }
         return tc->cpuId();
       case MISCREG_HCC_EPOCH:
         if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
@@ -565,7 +568,14 @@ ISA::readMiscReg(RegIndex idx)
         }
         return 0;
       case MISCREG_HCC_RBASE:
+        if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
+            return seq->getHccPersistBase();
+        }
+        return 0;
       case MISCREG_HCC_RLIMIT:
+        if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
+            return seq->getHccPersistLimit();
+        }
         return 0;
       case MISCREG_ULI_RECV_RESP:
         if (auto *uli = UliNetwork::instance()) {

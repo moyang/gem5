@@ -46,6 +46,7 @@ class UliNetwork : public ClockedObject
     void notifyHandlerExit(int core_id);
     // Called when ustatus.uie transitions to 0: NACK any unaccepted pending req
     void notifyUieDisabled(int core_id);
+    int getVirtualWorkerId(int core_id) const;
 
     int numCores() const { return cpus.size(); }
 
@@ -63,11 +64,17 @@ class UliNetwork : public ClockedObject
     struct CoreUliUnit
     {
         uint16_t asid = 1;
+        int virtualWorkerId = 0;
 
         bool reqBufValid = false;
         uint32_t reqBufSrc = 0;
         uint64_t reqBufPayload = 0;
         Tick reqArrivedTick = 0;
+
+        // Hardware-latched requester capability (prevents forged uli.send_resp targets!)
+        bool pendingRespValid = false;
+        int pendingRespDst = -1;
+        uint16_t pendingRespAsid = 0;
 
         bool respBufValid = false;
         uint32_t respBufStatus = 0; // 0 = ACK, 1 = NACK
@@ -79,6 +86,9 @@ class UliNetwork : public ClockedObject
 
         bool inHandler = false;
         Tick handlerEnterTick = 0;
+
+        // Per-core LRU vUITT$ tag list (front = MRU, back = LRU)
+        std::vector<int> vuittLru;
     };
 
     int numRows;
@@ -94,6 +104,8 @@ class UliNetwork : public ClockedObject
     Cycles sharedNocExtraCycles;
     Cycles preemptIntervalCycles;
     Cycles preemptDurationCycles;
+    int vuittEntries;
+    Cycles vuittMissLatency;
     size_t nextPreemptVictim = 0;
 
     std::vector<BaseCPU *> cpus;
@@ -135,8 +147,10 @@ class UliNetwork : public ClockedObject
         statistics::Scalar handlersCompleted;
         statistics::Scalar reqBytes;
         statistics::Scalar respBytes;
-        // 2027 vUITT & UCIe counters
+        // 2027 vUITT$ & D2D counters
         statistics::Scalar vUittHits;
+        statistics::Scalar vUittCacheHits;
+        statistics::Scalar vUittCacheMisses;
         statistics::Scalar vUittPreemptNacks;
         statistics::Scalar vUittAsidNacks;
         statistics::Scalar ucieCrossings;

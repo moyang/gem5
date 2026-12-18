@@ -43,3 +43,9 @@ class UliNetwork(ClockedObject):
     preempt_duration_cycles = Param.Cycles(
         5000, "Duration a preempted worker's vUITT entry remains invalid"
     )
+    vuitt_entries = Param.Int(
+        0, "Per-core LRU vUITT$ capacity (0 = fixed-latency mode; >0 = real LRU cache)"
+    )
+    vuitt_miss_latency = Param.Cycles(
+        32, "L2-backed vUITT$ miss refill latency in cycles"
+    )
