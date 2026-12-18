@@ -19,6 +19,11 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
    RubyPrefetcher * prefetcher;
    int l2_select_num_bits;
    int coherence_mode := 0;
+   bool enable_clean_retain_flush := "False";
+   bool enable_norfo_store := "False";
+   Addr numa_local_base := 0;
+   int numa_chiplet_bits := 0;
+   int numa_chiplet_low_bit := 29;
    Cycles l1_request_latency := 1;
    Cycles l1_response_latency := 1;
    Cycles to_l2_latency := 1;
@@ -78,16 +83,20 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
     DNV_SINK_WB_ACK, AccessPermission:Busy,       desc="DeNovo sinking WB_ACK after race";
 
     // ---- Modes 2 & 3: GPU-WT / GPU-WB states ----
-    G_M,      AccessPermission:Read_Write, desc="GPU-WB Modified (dirty bytes in writeMask)";
-    G_IS,     AccessPermission:Busy,       desc="GPU-WT/WB/Ifetch issued HCC_READ";
-    G_IM,     AccessPermission:Busy,       desc="GPU-WB store miss issued HCC_READ";
-    G_WT_HIT, AccessPermission:Busy,       desc="GPU-WT store hit waiting WB_ACK";
-    G_WT_MISS,AccessPermission:Busy,       desc="GPU-WT store miss (no-write-alloc) waiting WB_ACK";
-    G_MI,     AccessPermission:Busy,       desc="GPU-WB dirty replacement waiting WB_ACK";
-    G_MFLUSH, AccessPermission:Busy,       desc="GPU-WB whole-cache flush line waiting WB_ACK";
-    G_AMO,    AccessPermission:Busy,       desc="GPU-WT/WB remote AMO waiting HCC_AMO_ACK";
-    G_LL,     AccessPermission:Busy,       desc="GPU-WT/WB remote LL waiting HCC_LL_DATA";
-    G_SC,     AccessPermission:Busy,       desc="GPU-WT/WB remote SC waiting HCC_SC_SUCCESS/FAIL";
+    G_M,           AccessPermission:Read_Write, desc="GPU-WB Modified (all 64B valid, dirty bytes in writeMask)";
+    G_MP,          AccessPermission:Read_Write, desc="Sluice v2 No-RFO Partial Dirty (only writeMask bytes valid)";
+    G_MP_FILL,     AccessPermission:Busy,       desc="Sluice v2 G_MP lazy L2 read-fill merging clean bytes (Load)";
+    G_MP_FILL_ST,  AccessPermission:Busy,       desc="Sluice v2 G_MP lazy L2 read-fill merging clean bytes (sub-word Store)";
+    G_IS,          AccessPermission:Busy,       desc="GPU-WT/WB/Ifetch issued HCC_READ";
+    G_IM,          AccessPermission:Busy,       desc="GPU-WB store miss issued HCC_READ";
+    G_WT_HIT,      AccessPermission:Busy,       desc="GPU-WT store hit waiting WB_ACK";
+    G_WT_MISS,     AccessPermission:Busy,       desc="GPU-WT store miss (no-write-alloc) waiting WB_ACK";
+    G_MI,          AccessPermission:Busy,       desc="GPU-WB dirty replacement waiting WB_ACK";
+    G_MFLUSH,      AccessPermission:Busy,       desc="GPU-WB flush line waiting WB_ACK (evict to I)";
+    G_MFLUSH_KEEP, AccessPermission:Busy,       desc="Sluice v2 clean-retaining flush waiting WB_ACK (downgrade to C)";
+    G_AMO,         AccessPermission:Busy,       desc="GPU-WT/WB remote AMO waiting HCC_AMO_ACK";
+    G_LL,          AccessPermission:Busy,       desc="GPU-WT/WB remote LL waiting HCC_LL_DATA";
+    G_SC,          AccessPermission:Busy,       desc="GPU-WT/WB remote SC waiting HCC_SC_SUCCESS/FAIL";
   }
 
   // EVENTS
@@ -107,16 +116,21 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
     Hcc_Ifetch,      desc="Software-coherent Instruction Fetch";
 
     // Modes 2 & 3: GPU-WT / GPU-WB CPU events
-    G_Load,          desc="GPU-WT/WB Load";
-    Gwt_Store,       desc="GPU-WT Write-Through Store";
-    Gwb_Store,       desc="GPU-WB Write-Back Store";
-    G_Atomic,        desc="GPU-WT/WB Remote AMO";
-    G_LL,            desc="GPU-WT/WB Remote Load-Linked";
-    G_SC,            desc="GPU-WT/WB Remote Store-Conditional";
+    G_Load,             desc="GPU-WT/WB Load";
+    G_Load_PartialHit,  desc="Sluice v2 Load hitting valid bytes of G_MP";
+    G_Load_PartialMiss, desc="Sluice v2 Load missing unwritten bytes of G_MP (lazy fill)";
+    G_Store_PartialMiss,desc="Sluice v2 Sub-word Store missing unwritten word of G_MP (lazy fill for 16b word WMask)";
+    Gwt_Store,          desc="GPU-WT Write-Through Store";
+    Gwb_Store,          desc="GPU-WB Write-Back Store";
+    Gwb_Store_NoRFO,    desc="Sluice v2 No-RFO local write-allocate store miss";
+    G_Atomic,           desc="GPU-WT/WB Remote AMO";
+    G_LL,               desc="GPU-WT/WB Remote Load-Linked";
+    G_SC,               desc="GPU-WT/WB Remote Store-Conditional";
 
     // Whole-L1D HCC software coherence events
-    HCC_Inv_All,     desc="Whole-L1D invalidate clean lines";
-    HCC_Flush_Line,  desc="Flush a single dirty line (part of hcc.flush.all)";
+    HCC_Inv_All,         desc="Whole-L1D/epoch invalidate clean lines";
+    HCC_Flush_Line,      desc="Flush a single dirty line and evict to I";
+    HCC_Flush_Line_Keep, desc="Sluice v2 clean-retaining flush (G_M -> C)";
 
     // Internal / replacement
     L1_Replacement,  desc="L1 Replacement", format="!r";
@@ -189,6 +203,18 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
   void wakeUpBuffers(Addr a);
   void profileMsgDelay(int virtualNetworkType, Cycles c);
 
+  MachineID mapL2Bank(Addr addr) {
+    if (numa_chiplet_bits > 0 && addr >= numa_local_base) {
+      int local_bits := l2_select_num_bits - numa_chiplet_bits;
+      NodeID chip_id := addrToID(bitSelect(addr, numa_chiplet_low_bit,
+                                           numa_chiplet_low_bit + numa_chiplet_bits - 1));
+      return mapAddressToRange(addr, MachineType:L2Cache,
+                               l2_select_low_bit, local_bits, chip_id);
+    }
+    return mapAddressToRange(addr, MachineType:L2Cache,
+                             l2_select_low_bit, l2_select_num_bits, intToID(0));
+  }
+
   Entry getCacheEntry(Addr addr), return_by_pointer="yes" {
     Entry L1Dcache_entry := static_cast(Entry, "pointer", L1Dcache[addr]);
     if (is_valid(L1Dcache_entry)) {
@@ -241,9 +267,24 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
   void functionalRead(Addr addr, Packet *pkt) {
     TBE tbe := TBEs[addr];
     if (is_valid(tbe)) {
-      testAndRead(addr, tbe.DataBlk, pkt);
+      if (tbe.TBEState == State:G_MP_FILL_ST) {
+        Entry e := getCacheEntry(addr);
+        if (is_valid(e)) {
+          testAndReadMask(addr, e.DataBlk, e.writeMask, pkt);
+        }
+      } else if (tbe.TBEState == State:G_MP_FILL ||
+          tbe.TBEState == State:G_MI || tbe.TBEState == State:G_MFLUSH) {
+        testAndReadMask(addr, tbe.DataBlk, tbe.writeMask, pkt);
+      } else {
+        testAndRead(addr, tbe.DataBlk, pkt);
+      }
     } else {
-      testAndRead(addr, getCacheEntry(addr).DataBlk, pkt);
+      Entry e := getCacheEntry(addr);
+      if (e.CacheState == State:G_MP) {
+        testAndReadMask(addr, e.DataBlk, e.writeMask, pkt);
+      } else {
+        testAndRead(addr, e.DataBlk, pkt);
+      }
     }
   }
 
@@ -459,8 +500,17 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
                   getL1DCacheEntry(in_msg.LineAddress), TBEs[in_msg.LineAddress]);
         } else if (in_msg.Type == RubyRequestType:FLUSH) {
           Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
-          trigger(Event:HCC_Flush_Line, in_msg.LineAddress,
-                  L1Dcache_entry, TBEs[in_msg.LineAddress]);
+          // Clean-retaining flush (G_M -> C) applies ONLY to selective hcc.flush.epoch (wfid == 1);
+          // whole-cache hcc.flush.all (wfid == 0) always drains and evicts to I.
+          if (enable_clean_retain_flush && in_msg.wfid == 1 &&
+              is_valid(L1Dcache_entry) &&
+              L1Dcache_entry.CacheState == State:G_M) {
+            trigger(Event:HCC_Flush_Line_Keep, in_msg.LineAddress,
+                    L1Dcache_entry, TBEs[in_msg.LineAddress]);
+          } else {
+            trigger(Event:HCC_Flush_Line, in_msg.LineAddress,
+                    L1Dcache_entry, TBEs[in_msg.LineAddress]);
+          }
         } else if (in_msg.Type == RubyRequestType:IFETCH) {
           Entry L1Icache_entry := getL1ICacheEntry(in_msg.LineAddress);
           if (is_valid(L1Icache_entry)) {
@@ -486,8 +536,26 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
           // Data access
           Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
           if (is_valid(L1Dcache_entry)) {
-            trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
-                    L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            if (coherence_mode == 3 && L1Dcache_entry.CacheState == State:G_MP &&
+                in_msg.Type == RubyRequestType:LD) {
+              if (L1Dcache_entry.writeMask.containsMask(in_msg.writeMask)) {
+                trigger(Event:G_Load_PartialHit, in_msg.LineAddress,
+                        L1Dcache_entry, TBEs[in_msg.LineAddress]);
+              } else {
+                trigger(Event:G_Load_PartialMiss, in_msg.LineAddress,
+                        L1Dcache_entry, TBEs[in_msg.LineAddress]);
+              }
+            } else if (coherence_mode == 3 && L1Dcache_entry.CacheState == State:G_MP &&
+                       in_msg.Type == RubyRequestType:ST &&
+                       !isWordAlignedStore(in_msg.PhysicalAddress, in_msg.Size) &&
+                       !L1Dcache_entry.writeMask.containsMask(in_msg.writeMask)) {
+              // Strict 16-bit word WriteMask soundness: sub-word store to unwritten word triggers lazy fill
+              trigger(Event:G_Store_PartialMiss, in_msg.LineAddress,
+                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            } else {
+              trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            }
           } else {
             Entry L1Icache_entry := getL1ICacheEntry(in_msg.LineAddress);
             if (is_valid(L1Icache_entry)) {
@@ -504,8 +572,17 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
                 in_msg.Type == RubyRequestType:Store_Conditional));
 
             if (no_alloc || L1Dcache.cacheAvail(in_msg.LineAddress)) {
-              trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
-                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+              // Strict 16-bit word WriteMask soundness: only word-aligned >=4B stores take No-RFO G_MP;
+              // sub-word (sb/sh/unaligned) store misses fall back to standard RFO G_IM!
+              if (coherence_mode == 3 && enable_norfo_store &&
+                  in_msg.Type == RubyRequestType:ST &&
+                  isWordAlignedStore(in_msg.PhysicalAddress, in_msg.Size)) {
+                trigger(Event:Gwb_Store_NoRFO, in_msg.LineAddress,
+                        L1Dcache_entry, TBEs[in_msg.LineAddress]);
+              } else {
+                trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                        L1Dcache_entry, TBEs[in_msg.LineAddress]);
+              }
             } else {
               Addr addr := L1Dcache.cacheProbe(in_msg.LineAddress);
               check_on_cache_probe(mandatoryQueue_in, addr);
@@ -529,8 +606,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETS;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -544,8 +620,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GET_INSTR;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -559,8 +634,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETX;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -574,8 +648,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:UPGRADE;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -590,8 +663,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:DNV_GETS;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -605,8 +677,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:DNV_GETX;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -621,8 +692,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.Type := CoherenceRequestType:DNV_PUTX;
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Requestor := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       if (cache_entry.Dirty) {
         out_msg.MessageSize := MessageSizeType:Writeback_Data;
         out_msg.DataBlk := cache_entry.DataBlk;
@@ -638,8 +708,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:HCC_READ;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -653,8 +722,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:HCC_WT;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.DataBlk := in_msg.WTData;
         out_msg.writeMask := in_msg.writeMask;
         out_msg.Dirty := true;
@@ -670,8 +738,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.addr := address;
       out_msg.Type := CoherenceRequestType:HCC_WB;
       out_msg.Requestor := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.DataBlk := cache_entry.DataBlk;
       out_msg.writeMask := cache_entry.writeMask;
       out_msg.Dirty := true;
@@ -685,8 +752,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:HCC_AMO;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.writeMask := in_msg.writeMask;
         out_msg.MessageSize := MessageSizeType:Request_Control;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -700,8 +766,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:HCC_LL;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.MessageSize := MessageSizeType:Request_Control;
         out_msg.AccessMode := in_msg.AccessMode;
       }
@@ -714,8 +779,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:HCC_SC;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapL2Bank(address));
         out_msg.DataBlk := in_msg.WTData;
         out_msg.writeMask := in_msg.writeMask;
         out_msg.MessageSize := MessageSizeType:Request_Control;
@@ -748,8 +812,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.DataBlk := cache_entry.DataBlk;
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Sender := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.MessageSize := MessageSizeType:Response_Data;
     }
   }
@@ -777,8 +840,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.DataBlk := tbe.DataBlk;
       out_msg.Dirty := tbe.Dirty;
       out_msg.Sender := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.MessageSize := MessageSizeType:Response_Data;
     }
   }
@@ -791,8 +853,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.DataBlk := cache_entry.DataBlk;
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Sender := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.MessageSize := MessageSizeType:Writeback_Data;
     }
   }
@@ -805,8 +866,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.DataBlk := tbe.DataBlk;
       out_msg.Dirty := tbe.Dirty;
       out_msg.Sender := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.MessageSize := MessageSizeType:Writeback_Data;
     }
   }
@@ -837,8 +897,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.Type := CoherenceRequestType:PUTX;
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Requestor := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       if (cache_entry.Dirty) {
         out_msg.MessageSize := MessageSizeType:Writeback_Data;
         out_msg.DataBlk := cache_entry.DataBlk;
@@ -853,8 +912,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.addr := address;
       out_msg.Type := CoherenceResponseType:UNBLOCK;
       out_msg.Sender := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.MessageSize := MessageSizeType:Response_Control;
     }
   }
@@ -864,8 +922,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
       out_msg.addr := address;
       out_msg.Type := CoherenceResponseType:EXCLUSIVE_UNBLOCK;
       out_msg.Sender := machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                        l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapL2Bank(address));
       out_msg.MessageSize := MessageSizeType:Response_Control;
     }
   }
@@ -908,24 +965,97 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
     cache_entry.Dirty := true;
   }
 
-  action(gwb_store_hit_local, "gsh", desc="GPU-WB local store hit (no coalescing to preserve writeMask)") {
+  action(gwb_store_hit_local, "gsh", desc="GPU-WB local store hit (no coalescing, externalHit=false)") {
     peek(mandatoryQueue_in, RubyRequest) {
       assert(is_valid(cache_entry));
       L1Dcache.setMRU(cache_entry);
       cache_entry.writeMask.orMask(in_msg.writeMask);
       cache_entry.Dirty := true;
-      sequencer.writeUniqueCallback(address, cache_entry.DataBlk);
+      sequencer.writeUniqueCallback(address, cache_entry.DataBlk, false);
     }
   }
 
-  action(gwb_store_miss_complete, "gsm", desc="GPU-WB store miss complete after L2 fill") {
+  action(gwb_store_norfo_alloc, "gsn", desc="Sluice v2 No-RFO local store miss allocation into G_MP") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      assert(is_valid(cache_entry));
+      L1Dcache.setMRU(cache_entry);
+      cache_entry.DataBlk.clear();
+      cache_entry.writeMask.clear();
+      cache_entry.writeMask.orMask(in_msg.writeMask);
+      cache_entry.Dirty := true;
+      sequencer.hccNoRfoAllocCallback(address);
+      sequencer.writeUniqueCallback(address, cache_entry.DataBlk, false);
+    }
+  }
+
+  action(gwb_load_partial_hit, "glph", desc="Sluice v2 non-coalescing load hit on G_MP valid words") {
+    assert(is_valid(cache_entry));
+    L1Dcache.setMRU(cache_entry);
+    sequencer.readUniqueCallback(address, cache_entry.DataBlk);
+  }
+
+  action(gwb_merge_partial_fill, "gmpf", desc="Sluice v2 merge clean L2 data into unwritten bytes of G_MP") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(cache_entry));
+      assert(is_valid(tbe));
+      cache_entry.DataBlk := in_msg.DataBlk;
+      cache_entry.DataBlk.copyPartial(tbe.DataBlk, tbe.writeMask);
+      cache_entry.writeMask := tbe.writeMask;
+      cache_entry.Dirty := true;
+    }
+  }
+
+  action(gwb_dirty_fill_load_hit, "gdfl", desc="Sluice v2 complete G_MP_FILL->G_M load preserving dirty epoch") {
+    assert(is_valid(cache_entry));
+    L1Dcache.setMRU(cache_entry);
+    sequencer.readDirtyFillCallback(address, cache_entry.DataBlk);
+  }
+
+  action(gwb_save_subword_st_tbe, "gssw", desc="Save pending sub-word store mask on G_MP->G_MP_FILL_ST") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      assert(is_valid(tbe));
+      tbe.writeMask.orMask(in_msg.writeMask);
+    }
+  }
+
+  action(gwb_merge_partial_fill_st, "gmpfs", desc="Merge clean L2 data + prior G_MP bytes and complete sub-word store") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(cache_entry));
+      assert(is_valid(tbe));
+      // Save existing G_MP bytes (cache_entry.writeMask) over clean L2 data, then add new sub-word mask
+      DataBlock merged := in_msg.DataBlk;
+      merged.copyPartial(cache_entry.DataBlk, cache_entry.writeMask);
+      cache_entry.DataBlk := merged;
+      cache_entry.writeMask := tbe.writeMask;
+      cache_entry.Dirty := true;
+      L1Dcache.setMRU(cache_entry);
+      sequencer.writeUniqueCallback(address, cache_entry.DataBlk, false);
+    }
+  }
+
+  action(hcc_evict_wb_start, "hews", desc="Track in-flight G_MI eviction WB so hcc.flush strictly drains it") {
+    sequencer.hccEvictWbStart();
+  }
+
+  action(hcc_evict_wb_done, "hewd", desc="Complete in-flight G_MI eviction WB tracking") {
+    sequencer.hccEvictWbDone();
+  }
+
+  action(hcc_clean_retain_done, "hcr", desc="Sluice v2 downgrade flushed G_M line to Clean C") {
+    assert(is_valid(cache_entry));
+    cache_entry.Dirty := false;
+    cache_entry.writeMask.clear();
+    sequencer.hccFlushLineCallback();
+  }
+
+  action(gwb_store_miss_complete, "gsm", desc="GPU-WB store miss complete after L2 fill (externalHit=true)") {
     assert(is_valid(cache_entry));
     assert(is_valid(tbe));
     L1Dcache.setMRU(cache_entry);
     cache_entry.writeMask.clear();
     cache_entry.writeMask.orMask(tbe.writeMask);
     cache_entry.Dirty := true;
-    sequencer.writeUniqueCallback(address, cache_entry.DataBlk);
+    sequencer.writeUniqueCallback(address, cache_entry.DataBlk, true);
   }
 
   action(gwt_store_hit_complete, "gwth", desc="GPU-WT store hit complete after WB_ACK") {
@@ -1114,7 +1244,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
   // =========================================================================
 
   // ---- Whole-L1D HCC invalidation (safe in any state since Sequencer drains first) ----
-  transition({NP, I, S, E, M, C, DNV_M, G_M}, HCC_Inv_All) {
+  transition({NP, I, S, E, M, C, DNV_M, G_M, G_MP}, HCC_Inv_All) {
     hcc_do_inv_all;
     k_popMandatoryQueue;
   }
@@ -1122,11 +1252,13 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
   // ---- Stalls in all transient states ----
   transition({IS, IM, IS_I, M_I, SM, SINK_WB_ACK,
               DNV_IS, DNV_IM, DNV_SM, DNV_MI, DNV_SINK_WB_ACK,
-              G_IS, G_IM, G_WT_HIT, G_WT_MISS, G_MI, G_MFLUSH, G_AMO, G_LL, G_SC},
+              G_IS, G_IM, G_MP_FILL, G_MP_FILL_ST, G_WT_HIT, G_WT_MISS, G_MI,
+              G_MFLUSH, G_MFLUSH_KEEP, G_AMO, G_LL, G_SC},
              {Load, Ifetch, Store, Load_Linked,
               Dnv_Load, Dnv_Store, Dnv_Load_Linked, Hcc_Ifetch,
-              G_Load, Gwt_Store, Gwb_Store, G_Atomic, G_LL, G_SC,
-              L1_Replacement, HCC_Flush_Line}) {
+              G_Load, G_Load_PartialHit, G_Load_PartialMiss, G_Store_PartialMiss,
+              Gwt_Store, Gwb_Store, Gwb_Store_NoRFO, G_Atomic, G_LL, G_SC,
+              L1_Replacement, HCC_Flush_Line, HCC_Flush_Line_Keep}) {
     z_stallAndWaitMandatoryQueue;
   }
 
@@ -1144,7 +1276,7 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
   }
 
   // Defensive flush on non-dirty lines
-  transition({NP, I, C, S, E, M, DNV_M}, HCC_Flush_Line) {
+  transition({NP, I, C, S, E, M, DNV_M}, {HCC_Flush_Line, HCC_Flush_Line_Keep}) {
     hcc_flush_line_done;
     k_popMandatoryQueue;
   }
@@ -1760,21 +1892,73 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
     kd_wakeUpDependents;
   }
 
-  // GPU-WB Dirty Replacement & Whole-Cache Flush
-  transition(G_M, L1_Replacement, G_MI) {
-    forward_eviction_to_cpu;
-    i_allocateTBE;
-    gwb_issueHCC_WB;
-    ff_deallocateL1CacheBlock;
+  // Sluice v2 No-RFO Partial-Valid Store Allocation (G_MP)
+  transition({NP, I}, Gwb_Store_NoRFO, G_MP) {
+    oo_allocateL1DCacheBlock;
+    gwb_store_norfo_alloc;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
   }
 
-  transition(G_MI, WB_Ack, I) {
+  transition(G_MP, Gwb_Store, G_MP) {
+    gwb_store_hit_local;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_MP, G_Load_PartialHit, G_MP) {
+    gwb_load_partial_hit;
+    uu_profileDataHit;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_MP, G_Load_PartialMiss, G_MP_FILL) {
+    i_allocateTBE;
+    ah_issueHCC_READ;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_MP_FILL, HCC_Data, G_M) {
+    gwb_merge_partial_fill;
+    gwb_dirty_fill_load_hit;
     s_deallocateTBE;
     o_popIncomingResponseQueue;
     kd_wakeUpDependents;
   }
 
-  transition(G_M, HCC_Flush_Line, G_MFLUSH) {
+  transition(G_MP, G_Store_PartialMiss, G_MP_FILL_ST) {
+    i_allocateTBE;
+    gwb_save_subword_st_tbe;
+    ah_issueHCC_READ;
+    uu_profileDataMiss;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_MP_FILL_ST, HCC_Data, G_M) {
+    gwb_merge_partial_fill_st;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // GPU-WB Dirty Replacement & Whole-Cache / Epoch-Scoped Flush
+  transition({G_M, G_MP}, L1_Replacement, G_MI) {
+    forward_eviction_to_cpu;
+    i_allocateTBE;
+    hcc_evict_wb_start;
+    gwb_issueHCC_WB;
+    ff_deallocateL1CacheBlock;
+  }
+
+  transition(G_MI, WB_Ack, I) {
+    hcc_evict_wb_done;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({G_M, G_MP}, HCC_Flush_Line, G_MFLUSH) {
     forward_eviction_to_cpu;
     i_allocateTBE;
     gwb_issueHCC_WB;
@@ -1789,11 +1973,26 @@ machine(MachineType:L1Cache, "HCC Two-Level L1 Cache Controller")
     kd_wakeUpDependents;
   }
 
+  // Sluice v2 Clean-Retaining Selective Flush (G_M -> C, zero post-steal eviction)
+  transition(G_M, HCC_Flush_Line_Keep, G_MFLUSH_KEEP) {
+    i_allocateTBE;
+    gwb_issueHCC_WB;
+    k_popMandatoryQueue;
+  }
+
+  transition(G_MFLUSH_KEEP, WB_Ack, C) {
+    hcc_clean_retain_done;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
   // GPU-WT & GPU-WB Remote Atomics / LL / SC at L2
-  // If line is dirty in GPU-WB (G_M), write back first then retry the sync op
-  transition(G_M, {G_Atomic, G_LL, G_SC}, G_MI) {
+  // If line is dirty in GPU-WB (G_M / G_MP), write back first then retry the sync op
+  transition({G_M, G_MP}, {G_Atomic, G_LL, G_SC}, G_MI) {
     forward_eviction_to_cpu;
     i_allocateTBE;
+    hcc_evict_wb_start;
     gwb_issueHCC_WB;
     ff_deallocateL1CacheBlock;
     z_stallAndWaitMandatoryQueue;

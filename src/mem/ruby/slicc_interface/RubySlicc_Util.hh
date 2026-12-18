@@ -84,6 +84,18 @@ intToID(int nodenum)
     return id;
 }
 
+inline NodeID
+addrToID(Addr nodenum)
+{
+    return static_cast<NodeID>(nodenum);
+}
+
+inline bool
+isWordAlignedStore(Addr addr, int size)
+{
+    return ((addr & 3) == 0) && (size >= 4) && ((size & 3) == 0);
+}
+
 inline int
 IDToInt(NodeID id)
 {

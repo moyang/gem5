@@ -47,6 +47,8 @@ Cycles intToCycles(int c);
 int cyclesToInt(Cycles c);
 Tick intToTick(int c);
 NodeID intToID(int nodenum);
+NodeID addrToID(Addr nodenum);
+bool isWordAlignedStore(Addr addr, int size);
 int IDToInt(NodeID id);
 int addressToInt(Addr addr);
 Addr intToAddress(int addr);

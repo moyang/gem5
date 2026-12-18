@@ -79,49 +79,103 @@ void
 Sequencer::setHccEpochCsr(uint64_t val)
 {
     uint8_t ep = static_cast<uint8_t>(val & 0xFu);
-    m_hcc_active_epoch = (ep == 0 || ep == 15) ? 1 : ep;
+    // Never clamp 0/15 to core-private Epoch 1 under Sluice v2 (clamp to shared mutable Epoch 2).
+    m_hcc_active_epoch = (ep == 0 || ep == 15) ? 2 : ep;
     uint32_t mask = static_cast<uint32_t>((val >> 16) & 0xFFFFu);
     m_hcc_epoch_mask = (mask == 0) ? 0xFFFEu : mask;
+    m_hcc_read_slot = static_cast<unsigned>((val >> 32) & 0x7u);
 }
 
 uint64_t
 Sequencer::getHccEpochCsr() const
 {
-    return (static_cast<uint64_t>(m_hcc_epoch_mask) << 16) |
+    return (static_cast<uint64_t>(m_hcc_read_slot) << 32) |
+           (static_cast<uint64_t>(m_hcc_epoch_mask) << 16) |
            static_cast<uint64_t>(m_hcc_active_epoch);
 }
 
 void
 Sequencer::setHccPersistBase(uint64_t val)
 {
-    unsigned slot = static_cast<unsigned>(val & 0x3u);
+    unsigned slot = static_cast<unsigned>(val & 0x7u);
+    bool allow_write = ((val >> 3) & 0x1u) != 0;
     Addr base = static_cast<Addr>(val & ~0x3FULL);
-    m_hcc_persist_regions[slot].base = base;
-    m_hcc_persist_regions[slot].valid =
-        (m_hcc_persist_regions[slot].limit > base);
+    auto &r = m_hcc_persist_regions[slot];
+    // Invalidate slot while updating base; setHccPersistLimit atomically activates (base, limit).
+    r.valid = false;
+    r.base = base;
+    r.allow_write = allow_write;
 }
 
 void
 Sequencer::setHccPersistLimit(uint64_t val)
 {
-    unsigned slot = static_cast<unsigned>(val & 0x3u);
+    unsigned slot = static_cast<unsigned>(val & 0x7u);
+    uint8_t target_epoch = static_cast<uint8_t>((val >> 3) & 0x7u);
     Addr limit = static_cast<Addr>(val & ~0x3FULL);
-    m_hcc_persist_regions[slot].limit = limit;
-    m_hcc_persist_regions[slot].valid =
-        (limit > m_hcc_persist_regions[slot].base);
+    auto &r = m_hcc_persist_regions[slot];
+    r.limit = limit;
+    r.target_epoch = target_epoch;
+    if (target_epoch == 0) {
+        r.allow_write = false;
+    }
+    r.valid = (limit > r.base);
+}
+
+uint64_t
+Sequencer::getHccPersistBase() const
+{
+    const auto &r = m_hcc_persist_regions[m_hcc_read_slot];
+    return (r.base & ~0x3FULL) | (r.allow_write ? 0x8ULL : 0ULL) |
+           static_cast<uint64_t>(m_hcc_read_slot & 0x7u);
+}
+
+uint64_t
+Sequencer::getHccPersistLimit() const
+{
+    const auto &r = m_hcc_persist_regions[m_hcc_read_slot];
+    return (r.limit & ~0x3FULL) |
+           (static_cast<uint64_t>(r.target_epoch & 0x7u) << 3) |
+           static_cast<uint64_t>(m_hcc_read_slot & 0x7u);
+}
+
+bool
+Sequencer::lookupHccRegion(Addr vaddr, bool is_store, uint8_t &out_epoch) const
+{
+    // Strict priority: any overlapping Epoch-0 (Shared-RO) slot ALWAYS dominates Epoch 1..7,
+    // preventing an overlapping writable slot from bypassing Epoch-0 write protection.
+    bool matched_rw = false;
+    uint8_t rw_epoch = 0;
+    for (unsigned i = 0; i < NUM_HCC_REGION_SLOTS; ++i) {
+        const auto &r = m_hcc_persist_regions[i];
+        if (r.valid && vaddr >= r.base && vaddr < r.limit) {
+            if (r.target_epoch == 0) {
+                if (is_store) {
+                    return false; // Epoch-0 RO always overrides any overlapping writable slot
+                }
+                out_epoch = 0;
+                return true;
+            }
+            if (!matched_rw) {
+                if (!is_store || r.allow_write) {
+                    matched_rw = true;
+                    rw_epoch = r.target_epoch;
+                }
+            }
+        }
+    }
+    if (matched_rw) {
+        out_epoch = rw_epoch;
+        return true;
+    }
+    return false;
 }
 
 bool
 Sequencer::isInHccPersistRegion(Addr vaddr) const
 {
-    for (int i = 0; i < 4; ++i) {
-        if (m_hcc_persist_regions[i].valid &&
-            vaddr >= m_hcc_persist_regions[i].base &&
-            vaddr < m_hcc_persist_regions[i].limit) {
-            return true;
-        }
-    }
-    return false;
+    uint8_t ep = 0;
+    return lookupHccRegion(vaddr, false, ep) && (ep == 0);
 }
 
 Sequencer::HccStats::HccStats(statistics::Group *parent)
@@ -134,7 +188,9 @@ Sequencer::HccStats::HccStats(statistics::Group *parent)
       ADD_STAT(flushSkippedLines, "Number of L1D dirty lines skipped by epoch-scoped flush"),
       ADD_STAT(flushCycles, "Total cycles stalled on HCC L1D flushes"),
       ADD_STAT(epochPersistentFills, "Number of L1D clean fills tagged persistent (epoch 0)"),
-      ADD_STAT(epochMutableFills, "Number of L1D fills/stores tagged with mutable epoch (1..15)")
+      ADD_STAT(epochPrivateFills, "Number of L1D fills/stores tagged core-private (epoch 1)"),
+      ADD_STAT(epochMutableFills, "Number of L1D fills/stores tagged with shared mutable epoch (1..15)"),
+      ADD_STAT(norfoStoreAllocs, "Number of L1D store misses allocated locally via No-RFO G_MP")
 {}
 
 Sequencer::Sequencer(const Params &p)
@@ -758,11 +814,12 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
                              const int cBusy, const MachineType mach,
                              Cycles initialRequestTime,
                              Cycles forwardRequestTime,
-                             Cycles firstResponseTime)
+                             Cycles firstResponseTime,
+                             const bool noCoales)
 {
     //
-    // Free up read requests until we hit the first Write request
-    // or end of the corresponding list.
+    // Free up read requests until we hit the first Write request,
+    // noCoales boundary (required on G_MP partial-valid hits), or end of list.
     //
     assert(address == makeLineAddress(address));
     assert(m_RequestTable.find(address) != m_RequestTable.end());
@@ -774,6 +831,11 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
     bool ruby_request = true;
     while (!seq_req_list.empty()) {
         SequencerRequest &seq_req = seq_req_list.front();
+        if (noCoales && !ruby_request) {
+            // Reissue next aliased request so G_MP writeMask is checked per-load
+            issueRequest(seq_req.pkt, seq_req.m_second_type);
+            break;
+        }
         if (processReadCallback(seq_req, data, ruby_request, externalHit, mach,
                                 initialRequestTime, forwardRequestTime,
                                 firstResponseTime)) {
@@ -796,6 +858,17 @@ Sequencer::readCallbackCBusy(Addr address, DataBlock &data, bool externalHit,
     if (seq_req_list.empty()) {
         m_RequestTable.erase(address);
     }
+}
+
+void
+Sequencer::readDirtyFillCallback(Addr address, DataBlock &data)
+{
+    // G_MP_FILL -> G_M lazy fill completes a load miss to unwritten bytes of a dirty line.
+    // Preserve the existing dirty line's epoch (never demote sticky wildcard 15!).
+    m_hcc_preserve_dirty_epoch = true;
+    readCallbackCBusy(address, data, true, -1, MachineType_NUM,
+                      Cycles(0), Cycles(0), Cycles(0), false);
+    m_hcc_preserve_dirty_epoch = false;
 }
 
 void
@@ -891,7 +964,7 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
                          printAddress(request_address));
 
     // update the data unless it is a non-data-carrying flush
-    // Sluice Epoch-Scoped Selective HCC tag stamping on data accesses
+    // Sluice v2 Multi-Class Epoch-Scoped Selective HCC tag stamping on data accesses
     if (m_hcc_coherence_mode >= 1 && m_dataCache_ptr != nullptr &&
         type != RubyRequestType_IFETCH &&
         type != RubyRequestType_FLUSH &&
@@ -899,41 +972,73 @@ Sequencer::hitCallback(SequencerRequest *srequest, DataBlock &data,
         Addr line_addr = makeLineAddress(request_address);
         AbstractCacheEntry *entry = m_dataCache_ptr->lookup(line_addr);
         if (entry != nullptr) {
-            bool is_store_or_dirty =
-                (type == RubyRequestType_ST) ||
-                (entry->m_Permission == AccessPermission_Read_Write);
-            if (is_store_or_dirty) {
-                // Writes NEVER retain epoch 0; cross-epoch dirty writes promote to sticky wildcard (15).
-                // On a true fresh fill (externalHit), initialize tag to active epoch; on a store hit,
-                // never demote sticky wildcard (15).
-                if (externalHit) {
-                    entry->m_hccEpoch = m_hcc_active_epoch;
-                    hccStats.epochMutableFills++;
-                } else if (entry->m_hccEpoch == 0) {
-                    entry->m_hccEpoch = m_hcc_active_epoch;
+            if (m_hcc_preserve_dirty_epoch) {
+                // G_MP_FILL -> G_M: dirty partial line already holds its exact write epoch
+                // (1..14 or sticky wildcard 15); never overwrite or demote it on lazy fill.
+            } else if (type == RubyRequestType_ST) {
+                uint8_t target_ep = m_hcc_active_epoch;
+                bool is_priv_region = pkt->req->hasVaddr() &&
+                    lookupHccRegion(pkt->req->getVaddr(), true, target_ep);
+                if (!is_priv_region) {
+                    target_ep = m_hcc_active_epoch;
+                }
+                // Writes NEVER retain epoch 0. On a fresh fill (externalHit) or brand-new
+                // No-RFO alloc (HCC_EPOCH_UNINIT) or local C->G_M store promotion from Epoch 0,
+                // initialize tag to target_ep; on a dirty hit, cross-epoch writes promote to
+                // sticky wildcard 15, and sticky wildcard 15 is NEVER demoted.
+                if (externalHit ||
+                    entry->m_hccEpoch == AbstractCacheEntry::HCC_EPOCH_UNINIT ||
+                    entry->m_hccEpoch == 0) {
+                    entry->m_hccEpoch = target_ep;
+                    if (is_priv_region && target_ep == 1) {
+                        hccStats.epochPrivateFills++;
+                    } else {
+                        hccStats.epochMutableFills++;
+                    }
                 } else if (entry->m_hccEpoch >= 1 && entry->m_hccEpoch <= 14 &&
-                           entry->m_hccEpoch != m_hcc_active_epoch) {
+                           entry->m_hccEpoch != target_ep) {
                     entry->m_hccEpoch = 15;
                 }
             } else if (type == RubyRequestType_LD &&
                        (entry->m_Permission == AccessPermission_Maybe_Stale ||
                         entry->m_Permission == AccessPermission_Busy)) {
-                // Note: In SLICC, readCallback runs inside the G_IS->C miss transition BEFORE
-                // next_state sets Maybe_Stale, so entry->m_Permission is Busy on true clean fills!
-                bool is_persist = pkt->req->hasVaddr() &&
-                    isInHccPersistRegion(pkt->req->getVaddr());
+                // Clean fills (G_IS -> C) run with Busy permission before next_state sets Maybe_Stale.
+                // Freshly allocated blocks start with HCC_EPOCH_UNINIT (0xFF), distinct from wildcard 15.
+                uint8_t reg_ep = m_hcc_active_epoch;
+                bool matched_reg = pkt->req->hasVaddr() &&
+                    lookupHccRegion(pkt->req->getVaddr(), false, reg_ep);
+                const bool is_uninit =
+                    (entry->m_hccEpoch == AbstractCacheEntry::HCC_EPOCH_UNINIT);
                 if (externalHit) {
-                    if (is_persist) {
-                        entry->m_hccEpoch = 0;
-                        hccStats.epochPersistentFills++;
+                    if (matched_reg && reg_ep == 0) {
+                        if (is_uninit || entry->m_hccEpoch == 0) {
+                            entry->m_hccEpoch = 0;
+                            hccStats.epochPersistentFills++;
+                        }
+                    } else if (matched_reg && reg_ep == 1) {
+                        if (is_uninit || entry->m_hccEpoch == 0 ||
+                            entry->m_hccEpoch == 1) {
+                            entry->m_hccEpoch = 1;
+                            hccStats.epochPrivateFills++;
+                        } else {
+                            entry->m_hccEpoch = 15;
+                        }
                     } else {
-                        entry->m_hccEpoch = m_hcc_active_epoch;
-                        hccStats.epochMutableFills++;
+                        uint8_t want_ep = matched_reg ? reg_ep : m_hcc_active_epoch;
+                        if (is_uninit || entry->m_hccEpoch == 0) {
+                            entry->m_hccEpoch = want_ep;
+                            hccStats.epochMutableFills++;
+                        } else if (entry->m_hccEpoch != want_ep) {
+                            entry->m_hccEpoch = 15;
+                        }
                     }
-                } else if (is_persist && entry->m_hccEpoch != 0) {
+                } else if (matched_reg && reg_ep == 0 && entry->m_hccEpoch != 0) {
                     entry->m_hccEpoch = 0;
-                } else if (!is_persist && entry->m_hccEpoch != 0 &&
-                           entry->m_hccEpoch != m_hcc_active_epoch) {
+                } else if (matched_reg && reg_ep == 1 && entry->m_hccEpoch == 0) {
+                    entry->m_hccEpoch = 1;
+                } else if (!matched_reg && entry->m_hccEpoch != 0 &&
+                           entry->m_hccEpoch != m_hcc_active_epoch &&
+                           entry->m_hccEpoch != 15) {
                     entry->m_hccEpoch = 15;
                 }
             }
@@ -1180,6 +1285,18 @@ Sequencer::hccInvAllCallback(int invalidated_lines)
 }
 
 void
+Sequencer::hccNoRfoAllocCallback(Addr address)
+{
+    hccStats.norfoStoreAllocs++;
+    if (m_dataCache_ptr != nullptr) {
+        AbstractCacheEntry *entry = m_dataCache_ptr->lookup(makeLineAddress(address));
+        if (entry != nullptr) {
+            entry->m_hccEpoch = AbstractCacheEntry::HCC_EPOCH_UNINIT;
+        }
+    }
+}
+
+void
 Sequencer::hccFlushLineCallback()
 {
     assert(m_hcc_sync_pkt != nullptr && m_num_pending_hcc_flushes > 0);
@@ -1191,7 +1308,7 @@ Sequencer::hccFlushLineCallback()
 }
 
 void
-Sequencer::hccFlushL1(uint32_t epoch_mask)
+Sequencer::hccFlushL1(uint32_t epoch_mask, bool is_selective)
 {
     assert(m_dataCache_ptr != nullptr);
     assert(m_num_pending_hcc_flushes == 0);
@@ -1213,6 +1330,9 @@ Sequencer::hccFlushL1(uint32_t epoch_mask)
                 clockEdge(), m_ruby_system->getBlockSizeBytes(), m_ruby_system,
                 addr, 0, 0, request_type, RubyAccessMode_Supervisor,
                 nullptr);
+            // Encode selective vs whole-cache flush so G_M->C clean retention applies ONLY to
+            // hcc.flush.epoch, while hcc.flush.all always drains and evicts to I.
+            msg->m_wfid = is_selective ? 1 : 0;
             assert(m_mandatory_q_ptr != NULL);
             Tick latency = cyclesToTicks(
                 m_controller->mandatoryQueueLatency(request_type));
@@ -1232,7 +1352,8 @@ Sequencer::empty() const
 {
     return m_RequestTable.empty() &&
            m_UnaddressedRequestTable.empty() &&
-           m_hcc_sync_pkt == nullptr;
+           m_hcc_sync_pkt == nullptr &&
+           m_hcc_inflight_evict_wbs == 0;
 }
 
 RequestStatus
@@ -1253,13 +1374,16 @@ Sequencer::makeRequest(PacketPtr pkt)
     // Whole-L1D / Epoch-Scoped HCC cache management
     // (hcc.inval.all, hcc.flush.all, hcc.inval.epoch, hcc.flush.epoch)
     if (pkt->req->isWholeCache()) {
-        if (m_outstanding_count > 0) {
+        // Also wait for any in-flight G_MI capacity-eviction writebacks to receive WB_Ack
+        // so hcc.flush.{epoch,all} strictly drains evicted dirty lines before synchronization!
+        if (m_outstanding_count > 0 || m_hcc_inflight_evict_wbs > 0) {
             return RequestStatus_BufferFull;
         }
         m_hcc_sync_pkt = pkt;
         m_hcc_sync_start = curCycle();
         // Selective epoch ops always include wildcard bit 15, never bit 0 unless explicitly set
-        const uint32_t eff_mask = pkt->req->isEpochSelective()
+        const bool is_sel = pkt->req->isEpochSelective();
+        const uint32_t eff_mask = is_sel
             ? (m_hcc_epoch_mask | (1u << 15))
             : 0xFFFFu;
         if (pkt->isCleanInvalidateRequest()) {
@@ -1267,7 +1391,7 @@ Sequencer::makeRequest(PacketPtr pkt)
             m_hcc_sync_is_flush = true;
             hccStats.flushOps++;
             if (m_hcc_coherence_mode == 3) {
-                hccFlushL1(eff_mask);
+                hccFlushL1(eff_mask, is_sel);
             } else {
                 schedule(hccSyncNoopEvent, nextCycle());
             }
@@ -1506,6 +1630,12 @@ Sequencer::issueRequest(PacketPtr pkt, RubyRequestType secondary_type)
             msg->setWriteMask(offset, pkt->getSize(), noAtomicOps);
             msg->m_WTData.setData(pkt->getConstPtr<uint8_t>(), offset,
                                   pkt->getSize());
+        } else if (m_hcc_coherence_mode == 3 &&
+                   secondary_type == RubyRequestType_LD) {
+            // Populate byte-level access mask on GPU-WB loads for Sluice v2 No-RFO G_MP check
+            uint32_t offset = getOffset(pkt->getAddr());
+            std::vector<std::pair<int, AtomicOpFunctor *>> noAtomicOps;
+            msg->setWriteMask(offset, pkt->getSize(), noAtomicOps);
         }
 
         DPRINTFR(ProtocolTrace, "%15s %3s %10s%20s %6s>%-6s %#x %s\n",

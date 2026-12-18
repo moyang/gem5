@@ -128,11 +128,12 @@ class Sequencer : public RubyPort
                            firstResponseTime, noCoales);
     }
 
-    // Write callback that prevents coalescing
-    void writeUniqueCallback(Addr address, DataBlock& data)
+    // Write callback that prevents coalescing (externalHit=false for local L1D store hits/No-RFO)
+    void writeUniqueCallback(Addr address, DataBlock& data,
+                             const bool externalHit = true)
     {
-        writeCallbackCBusy(address, data, true, -1, MachineType_NUM, Cycles(0),
-                           Cycles(0), Cycles(0), true);
+        writeCallbackCBusy(address, data, externalHit, -1, MachineType_NUM,
+                           Cycles(0), Cycles(0), Cycles(0), true);
     }
 
     void
@@ -151,7 +152,8 @@ class Sequencer : public RubyPort
                            const MachineType mach = MachineType_NUM,
                            const Cycles initialRequestTime = Cycles(0),
                            const Cycles forwardRequestTime = Cycles(0),
-                           const Cycles firstResponseTime = Cycles(0));
+                           const Cycles firstResponseTime = Cycles(0),
+                           const bool noCoales = false);
 
     void
     readCallback(Addr address, DataBlock &data, const bool externalHit = false,
@@ -162,8 +164,20 @@ class Sequencer : public RubyPort
     {
         readCallbackCBusy(address, data, externalHit, -1, mach,
                           initialRequestTime, forwardRequestTime,
-                          firstResponseTime);
+                          firstResponseTime, false);
     }
+
+    // Read callback that prevents coalescing (required for Sluice v2 G_MP partial-valid hits)
+    void
+    readUniqueCallback(Addr address, DataBlock &data,
+                       const bool externalHit = false)
+    {
+        readCallbackCBusy(address, data, externalHit, -1, MachineType_NUM,
+                          Cycles(0), Cycles(0), Cycles(0), true);
+    }
+
+    // Dirty lazy-fill callback for G_MP_FILL -> G_M: preserves existing dirty epoch (incl. sticky 15)
+    void readDirtyFillCallback(Addr address, DataBlock &data);
 
     void atomicCallbackCBusy(Addr address, DataBlock &data,
                              const bool externalHit = false,
@@ -198,17 +212,29 @@ class Sequencer : public RubyPort
     void invL1();
     void hccInvAllCallback(int invalidated_lines);
     void hccFlushLineCallback();
-    void hccFlushL1(uint32_t epoch_mask = 0xFFFFu);
+    void hccNoRfoAllocCallback(Addr address);
+    void hccEvictWbStart() { m_hcc_inflight_evict_wbs++; }
+    void hccEvictWbDone() {
+        assert(m_hcc_inflight_evict_wbs > 0);
+        m_hcc_inflight_evict_wbs--;
+        if (m_hcc_inflight_evict_wbs == 0) {
+            trySendRetries();
+        }
+    }
+    void hccFlushL1(uint32_t epoch_mask = 0xFFFFu, bool is_selective = false);
     void hccCompleteSync();
     int getHccPendingInvMask() const { return static_cast<int>(m_hcc_pending_inv_mask); }
 
-    // Sluice Epoch-Scoped Selective HCC CSR handlers & global per-CPU registry
+    // Sluice v2 Multi-Class Epoch-Scoped HCC CSR handlers & global per-CPU registry
     static Sequencer* getHccSequencer(int cpu_id);
     void setHccEpochCsr(uint64_t val);
     uint64_t getHccEpochCsr() const;
     void setHccPersistBase(uint64_t val);
     void setHccPersistLimit(uint64_t val);
+    uint64_t getHccPersistBase() const;
+    uint64_t getHccPersistLimit() const;
     bool isInHccPersistRegion(Addr vaddr) const;
+    bool lookupHccRegion(Addr vaddr, bool is_store, uint8_t &out_epoch) const;
 
     RequestStatus makeRequest(PacketPtr pkt) override;
     virtual bool empty() const;
@@ -335,13 +361,19 @@ class Sequencer : public RubyPort
     uint8_t m_hcc_active_epoch;
     uint32_t m_hcc_epoch_mask;
     uint32_t m_hcc_pending_inv_mask;
+    unsigned m_hcc_read_slot = 0;
+    int m_hcc_inflight_evict_wbs = 0;
+    bool m_hcc_preserve_dirty_epoch = false;
     struct HccPersistRegion
     {
         Addr base = 0;
         Addr limit = 0;
+        uint8_t target_epoch = 0;
+        bool allow_write = false;
         bool valid = false;
     };
-    HccPersistRegion m_hcc_persist_regions[4];
+    static constexpr unsigned NUM_HCC_REGION_SLOTS = 8;
+    HccPersistRegion m_hcc_persist_regions[NUM_HCC_REGION_SLOTS];
     EventFunctionWrapper hccSyncNoopEvent;
 
     struct HccStats : public statistics::Group
@@ -355,7 +387,9 @@ class Sequencer : public RubyPort
         statistics::Scalar flushSkippedLines;
         statistics::Scalar flushCycles;
         statistics::Scalar epochPersistentFills;
+        statistics::Scalar epochPrivateFills;
         statistics::Scalar epochMutableFills;
+        statistics::Scalar norfoStoreAllocs;
     } hccStats;
 
     CacheMemory* m_dataCache_ptr;

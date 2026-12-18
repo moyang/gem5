@@ -110,11 +110,14 @@ class AbstractCacheEntry : public ReplaceableEntry
     AccessPermission m_Permission; // Access permission for this
                                    // block, required by CacheMemory
 
-    // 4-bit Sluice HCC region/epoch tag:
-    //   0     = Persistent/read-only AI serving table (preserved across epoch flush/inval)
-    //   1..14 = Mutable task/sandbox/DAG epoch ID
-    //   15    = Wildcard (multi-epoch dirty or uncategorized mutable line)
-    uint8_t m_hccEpoch = 15;
+    // 4-bit Sluice v2 Multi-Class HCC region/epoch tag:
+    //   0     = Shared Read-Only persistent AI serving table (preserved across epoch flush/inval)
+    //   1     = Core-private mutable worker arena (preserved by 0xFFFC steal CMOs)
+    //   2..14 = Shared mutable task/sandbox/phase epoch ID
+    //   15    = Sticky wildcard (multi-epoch dirty line; never demoted on hit)
+    //   0xFF  = Uninitialized freshly allocated line (distinct from sticky wildcard 15)
+    static constexpr uint8_t HCC_EPOCH_UNINIT = 0xFF;
+    uint8_t m_hccEpoch = HCC_EPOCH_UNINIT;
 
     // Get the last access Tick.
     Tick getLastAccess() { return m_last_touch_tick; }

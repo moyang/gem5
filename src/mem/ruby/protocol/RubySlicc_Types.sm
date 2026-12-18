@@ -143,7 +143,10 @@ structure (Sequencer, external = "yes") {
   void writeCallbackCBusy(Addr, DataBlock, bool, int);
 
   void writeUniqueCallback(Addr, DataBlock);
+  void writeUniqueCallback(Addr, DataBlock, bool);
   void writeUniqueCallbackCBusy(Addr, DataBlock, int);
+  void readUniqueCallback(Addr, DataBlock);
+  void readDirtyFillCallback(Addr, DataBlock);
 
   void atomicCallback(Addr, DataBlock);
   void atomicCallback(Addr, DataBlock, bool);
@@ -169,6 +172,9 @@ structure (Sequencer, external = "yes") {
   void invL1Callback();
   void hccInvAllCallback(int);
   void hccFlushLineCallback();
+  void hccNoRfoAllocCallback(Addr);
+  void hccEvictWbStart();
+  void hccEvictWbDone();
   int getHccPendingInvMask();
 
   void recordRequestType(SequencerRequestType);
