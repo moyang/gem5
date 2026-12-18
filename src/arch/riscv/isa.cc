@@ -32,6 +32,7 @@
 
 #include "arch/riscv/isa.hh"
 #include "dev/riscv/uli_network.hh"
+#include "mem/ruby/system/Sequencer.hh"
 
 #include <algorithm>
 #include <ctime>
@@ -290,6 +291,9 @@ const std::array<const char *, NUM_MISCREGS> MiscRegNames = {{
     [MISCREG_ULI_RECV_REQ]  = "ULI_RECV_REQ",
     [MISCREG_ULI_SEND_RESP] = "ULI_SEND_RESP",
     [MISCREG_ULI_CORE_ID]   = "ULI_CORE_ID",
+    [MISCREG_HCC_EPOCH]     = "HCC_EPOCH",
+    [MISCREG_HCC_RBASE]     = "HCC_RBASE",
+    [MISCREG_HCC_RLIMIT]    = "HCC_RLIMIT",
 
     [MISCREG_FFLAGS_EXE]    = "FFLAGS_EXE",
 }};
@@ -555,6 +559,14 @@ ISA::readMiscReg(RegIndex idx)
         return tc->contextId();
       case MISCREG_ULI_CORE_ID:
         return tc->cpuId();
+      case MISCREG_HCC_EPOCH:
+        if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
+            return seq->getHccEpochCsr();
+        }
+        return 0;
+      case MISCREG_HCC_RBASE:
+      case MISCREG_HCC_RLIMIT:
+        return 0;
       case MISCREG_ULI_RECV_RESP:
         if (auto *uli = UliNetwork::instance()) {
             return uli->recvResp(tc->cpuId());
@@ -796,6 +808,21 @@ ISA::setMiscReg(RegIndex idx, RegVal val)
         case MISCREG_ULI_RECV_RESP:
         case MISCREG_ULI_RECV_REQ:
         case MISCREG_ULI_CORE_ID:
+            return;
+        case MISCREG_HCC_EPOCH:
+            if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
+                seq->setHccEpochCsr(val);
+            }
+            return;
+        case MISCREG_HCC_RBASE:
+            if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
+                seq->setHccPersistBase(val);
+            }
+            return;
+        case MISCREG_HCC_RLIMIT:
+            if (auto *seq = ruby::Sequencer::getHccSequencer(tc->cpuId())) {
+                seq->setHccPersistLimit(val);
+            }
             return;
         case MISCREG_CYCLE: {
             const RegVal cur_cycle =

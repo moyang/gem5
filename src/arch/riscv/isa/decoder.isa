@@ -1439,6 +1439,18 @@ decode QUADRANT default Unknown::unknown() {
                                        RELEASE, STRICT_ORDER],
                             inst_flags=[IsReadBarrier, IsWriteBarrier,
                                         IsNonSpeculative, IsSerializeAfter]);
+                        0x12: hcc_inval_epoch({{
+                            Mem = 0;
+                        }}, mem_flags=[INVALIDATE, DST_POC, WHOLE_CACHE,
+                                       EPOCH_SELECTIVE, RELEASE, STRICT_ORDER],
+                            inst_flags=[IsReadBarrier, IsWriteBarrier,
+                                        IsNonSpeculative, IsSerializeAfter]);
+                        0x13: hcc_flush_epoch({{
+                            Mem = 0;
+                        }}, mem_flags=[CLEAN, INVALIDATE, DST_POC, WHOLE_CACHE,
+                                       EPOCH_SELECTIVE, RELEASE, STRICT_ORDER],
+                            inst_flags=[IsReadBarrier, IsWriteBarrier,
+                                        IsNonSpeculative, IsSerializeAfter]);
                     }
                 }
             }
